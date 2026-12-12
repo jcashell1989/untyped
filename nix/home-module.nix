@@ -8,6 +8,12 @@ self:
 let
   cfg = config.services.untyped;
   defaultPackage = self.packages.${pkgs.stdenv.hostPlatform.system}.untyped;
+  configPath =
+    if pkgs.stdenv.hostPlatform.isDarwin then
+      "${config.home.homeDirectory}/Library/Application Support/untyped/config.json"
+    else
+      "${config.xdg.configHome}/untyped/config.json";
+  settingsJson = pkgs.writeText "untyped-settings.json" (builtins.toJSON cfg.settings);
 
   hyprlandLuaConfig = ''
     -- Untyped dictation: hold ${cfg.hyprland.pushToTalkKey} (push-to-talk)${
@@ -35,6 +41,22 @@ in
       type = lib.types.package;
       default = defaultPackage;
       description = "The untyped client package to install.";
+    };
+
+    settings = lib.mkOption {
+      type = lib.types.attrsOf lib.types.anything;
+      default = { };
+      example = {
+        gateway_url = "https://dictate.example.com";
+        oidc_issuer = "https://auth.example.com";
+        oidc_client_id = "untyped-client";
+        oidc_audience = "untyped-api";
+      };
+      description = ''
+        Client configuration keys merged into Untyped's config.json on activation.
+        Keeps config.json writable so `untyped config set-*` commands continue to work
+        while keeping declared keys reconciled across rebuilds.
+      '';
     };
 
     systemdTarget = lib.mkOption {
@@ -95,6 +117,35 @@ in
       cfg.package
     ];
 
+    home.activation.configureUntyped = lib.mkIf (cfg.settings != { }) (
+      lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+        cfg_path="${configPath}"
+        cfg_dir="$(dirname "$cfg_path")"
+        if [ -z "''${DRY_RUN:-}" ]; then
+          mkdir -p "$cfg_dir"
+          tmp="$(mktemp "$cfg_dir/.config.json.XXXXXX")"
+          if [ -f "$cfg_path" ] && ${pkgs.jq}/bin/jq -e 'type == "object"' "$cfg_path" >/dev/null 2>&1; then
+            ${pkgs.jq}/bin/jq -s '.[0] * .[1]' "$cfg_path" "${settingsJson}" > "$tmp"
+          else
+            ${pkgs.jq}/bin/jq '.' "${settingsJson}" > "$tmp"
+          fi
+          chmod 600 "$tmp"
+          if [ ! -f "$cfg_path" ] || [ -L "$cfg_path" ] || ! cmp -s "$tmp" "$cfg_path"; then
+            mv -f "$tmp" "$cfg_path"
+            ${lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+              if ${pkgs.systemd}/bin/systemctl --user is-active --quiet untyped.service 2>/dev/null; then
+                ${pkgs.systemd}/bin/systemctl --user restart untyped.service || true
+              fi
+            ''}
+          else
+            rm -f "$tmp"
+          fi
+        else
+          $VERBOSE_ECHO "Would merge declared services.untyped.settings into $cfg_path"
+        fi
+      ''
+    );
+
     systemd.user.services.untyped = lib.mkIf pkgs.stdenv.hostPlatform.isLinux {
       Unit = {
         Description = "Untyped local dictation daemon";
@@ -103,6 +154,7 @@ in
           "pipewire.service"
         ];
         PartOf = [ cfg.systemdTarget ];
+        X-Restart-Triggers = lib.optionals (cfg.settings != { }) [ "${settingsJson}" ];
       };
       Service = {
         Type = "simple";

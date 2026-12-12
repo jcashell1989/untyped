@@ -33,6 +33,12 @@ services.untyped = {
     enable = true;
     format = "conf"; # or "lua"
   };
+  settings = {
+    gateway_url = "https://dictate.example.com";
+    oidc_issuer = "https://auth.example.com";
+    oidc_client_id = "untyped-client";
+    oidc_audience = "untyped-api";
+  };
 };
 ```
 
@@ -41,7 +47,15 @@ services.untyped = {
 ```nix
 imports = [ inputs.untyped.darwinModules.default ];
 
-services.untyped.enable = true;
+services.untyped = {
+  enable = true;
+  settings = {
+    gateway_url = "https://dictate.example.com";
+    oidc_issuer = "https://auth.example.com";
+    oidc_client_id = "untyped-client";
+    oidc_audience = "untyped-api";
+  };
+};
 ```
 
 ## Quickstart

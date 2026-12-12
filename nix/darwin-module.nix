@@ -9,6 +9,8 @@ let
   cfg = config.services.untyped;
   defaultPackage = self.packages.${pkgs.stdenv.hostPlatform.system}.untyped;
   appBin = "${cfg.appDir}/Contents/MacOS/untyped";
+  configPath = "/Users/${cfg.user}/Library/Application Support/untyped/config.json";
+  settingsJson = pkgs.writeText "untyped-settings.json" (builtins.toJSON cfg.settings);
 
   infoPlist = pkgs.writeText "untyped-Info.plist" ''
     <?xml version="1.0" encoding="UTF-8"?>
@@ -82,6 +84,22 @@ in
       default = true;
       description = "Install an `untyped` CLI wrapper on system PATH pointing to the signed .app binary.";
     };
+
+    settings = lib.mkOption {
+      type = lib.types.attrsOf lib.types.anything;
+      default = { };
+      example = {
+        gateway_url = "https://dictate.example.com";
+        oidc_issuer = "https://auth.example.com";
+        oidc_client_id = "untyped-client";
+        oidc_audience = "untyped-api";
+      };
+      description = ''
+        Client configuration keys merged into Untyped's config.json on activation.
+        Keeps config.json writable so `untyped config set-*` commands continue to work
+        while keeping declared keys reconciled across rebuilds without re-signing Untyped.app.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -96,20 +114,45 @@ in
       mkdir -p "$(dirname "${cfg.logPath}")"
       chown "${cfg.user}:staff" "$(dirname "${cfg.logPath}")"
 
-      untyped_changed=0
+      untyped_app_changed=0
+      untyped_config_changed=0
       if [ ! -f "${appBin}" ] || ! cmp -s "${cfg.package}/bin/untyped" "${appBin}"; then
-        untyped_changed=1
+        untyped_app_changed=1
       fi
       if [ ! -f "${cfg.appDir}/Contents/Info.plist" ] || ! cmp -s "${infoPlist}" "${cfg.appDir}/Contents/Info.plist"; then
-        untyped_changed=1
+        untyped_app_changed=1
       fi
 
-      if [ "$untyped_changed" = "1" ]; then
+      if [ "$untyped_app_changed" = "1" ]; then
         mkdir -p "${cfg.appDir}/Contents/MacOS"
         install -m 0755 "${cfg.package}/bin/untyped" "${appBin}"
         install -m 0644 "${infoPlist}" "${cfg.appDir}/Contents/Info.plist"
         chown -R "${cfg.user}:staff" "${cfg.appDir}"
         /usr/bin/codesign --force --deep --sign - "${cfg.appDir}"
+      fi
+
+      ${lib.optionalString (cfg.settings != { }) ''
+        untyped_cfg_path="${configPath}"
+        untyped_cfg_dir="$(dirname "$untyped_cfg_path")"
+        mkdir -p "$untyped_cfg_dir"
+        chown "${cfg.user}:staff" "$untyped_cfg_dir"
+        untyped_tmp="$(mktemp "$untyped_cfg_dir/.config.json.XXXXXX")"
+        if [ -f "$untyped_cfg_path" ] && ${pkgs.jq}/bin/jq -e 'type == "object"' "$untyped_cfg_path" >/dev/null 2>&1; then
+          ${pkgs.jq}/bin/jq -s '.[0] * .[1]' "$untyped_cfg_path" "${settingsJson}" > "$untyped_tmp"
+        else
+          ${pkgs.jq}/bin/jq '.' "${settingsJson}" > "$untyped_tmp"
+        fi
+        chown "${cfg.user}:staff" "$untyped_tmp"
+        chmod 600 "$untyped_tmp"
+        if [ ! -f "$untyped_cfg_path" ] || [ -L "$untyped_cfg_path" ] || ! cmp -s "$untyped_tmp" "$untyped_cfg_path"; then
+          mv -f "$untyped_tmp" "$untyped_cfg_path"
+          untyped_config_changed=1
+        else
+          rm -f "$untyped_tmp"
+        fi
+      ''}
+
+      if [ "$untyped_app_changed" = "1" ] || [ "$untyped_config_changed" = "1" ]; then
         uid="$(/usr/bin/id -u "${cfg.user}")"
         /bin/launchctl kickstart -k "gui/$uid/${cfg.bundleIdentifier}" 2>/dev/null || true
       fi
