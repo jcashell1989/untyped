@@ -1,0 +1,22 @@
+[Unit]
+Description=whisper.cpp server for Untyped dictation
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=untyped
+Group=video
+ExecStart=/usr/local/bin/whisper-server \
+    -m /var/lib/untyped/models/ggml-large-v3-turbo.bin \
+    --host 127.0.0.1 --port 8090 --language en
+Restart=on-failure
+RestartSec=3
+TimeoutStartSec=180
+MemoryMax=4G
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

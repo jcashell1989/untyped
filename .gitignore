@@ -1,0 +1,17 @@
+# Rust
+target/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Nix
+result
+result-*
+
+# OS / Editors
+.DS_Store
+*.swp
+.direnv/
