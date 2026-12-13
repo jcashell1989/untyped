@@ -466,6 +466,7 @@ def render_index_html() -> str:
 
   <script>
     const STORAGE_KEY = "voice_harvest_labeler_v1";
+    const CLIP_ID_RE = /^[A-Za-z0-9_-]+$/;
     let clips = [];
     let state = loadState();
     let currentFilter = "all";
@@ -473,13 +474,20 @@ def render_index_html() -> str:
     let focusedClipId = null;
 
     function loadState() {
+      const clean = Object.create(null);
       try {
         const raw = localStorage.getItem(STORAGE_KEY);
-        if (!raw) return {};
+        if (!raw) return clean;
         const parsed = JSON.parse(raw);
-        return parsed && typeof parsed === "object" ? parsed : {};
+        if (!parsed || typeof parsed !== "object") return clean;
+        for (const [key, val] of Object.entries(parsed)) {
+          if (CLIP_ID_RE.test(key) && val && typeof val === "object") {
+            clean[key] = val;
+          }
+        }
+        return clean;
       } catch {
-        return {};
+        return clean;
       }
     }
 
@@ -492,7 +500,10 @@ def render_index_html() -> str:
     }
 
     function clipState(clip) {
-      const saved = state[clip.clip_id] || {};
+      const saved =
+        state && Object.prototype.hasOwnProperty.call(state, clip.clip_id)
+          ? state[clip.clip_id] || {}
+          : {};
       return {
         text: typeof saved.text === "string" ? saved.text : clip.text,
         reviewed: Boolean(saved.reviewed),
@@ -502,6 +513,7 @@ def render_index_html() -> str:
     }
 
     function updateClipState(clip, patch) {
+      if (!CLIP_ID_RE.test(clip.clip_id)) return clipState(clip);
       const next = { ...clipState(clip), ...patch };
       state[clip.clip_id] = next;
       saveState();
@@ -538,7 +550,8 @@ def render_index_html() -> str:
         .replace(/&/g, "&amp;")
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;");
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
     }
 
     function renderFormattedHtml(text) {
@@ -1014,7 +1027,13 @@ def render_index_html() -> str:
         const items = Array.isArray(parsed.items) ? parsed.items : [];
         let imported = 0;
         for (const item of items) {
-          if (!item || typeof item.clip_id !== "string") continue;
+          if (
+            !item ||
+            typeof item.clip_id !== "string" ||
+            !CLIP_ID_RE.test(item.clip_id)
+          ) {
+            continue;
+          }
           state[item.clip_id] = {
             text: typeof item.labeled_text === "string" ? item.labeled_text : "",
             reviewed: Boolean(item.reviewed),
@@ -1036,7 +1055,7 @@ def render_index_html() -> str:
 
     document.getElementById("resetAllBtn").addEventListener("click", () => {
       if (!confirm("Clear all locally saved edits and review marks?")) return;
-      state = {};
+      state = Object.create(null);
       saveState();
       renderStats();
       renderClips();

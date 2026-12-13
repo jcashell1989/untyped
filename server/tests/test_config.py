@@ -84,3 +84,36 @@ def test_invalid_question_threshold_is_rejected(
 
     with pytest.raises(ValueError, match="PROSODY_QUESTION_THRESHOLD"):
         Settings.from_env()
+
+
+def test_validate_rejects_insecure_dev_auth_in_production_and_bad_oidc_schemes() -> (
+    None
+):
+    with pytest.raises(ValueError, match="ALLOW_INSECURE_DEV_AUTH"):
+        Settings(
+            environment="production",
+            oidc_issuer="https://auth.example.com",
+            oidc_audience="untyped-api",
+            allow_insecure_dev_auth=True,
+        ).validate()
+
+    for bad_url in (
+        "http://auth.example.com",
+        "file:///etc/passwd",
+        "https://user:pw@auth.example.com",
+    ):
+        with pytest.raises(ValueError, match="OIDC_ISSUER"):
+            Settings(oidc_issuer=bad_url, oidc_audience="untyped-api").validate()
+
+    with pytest.raises(ValueError, match="OIDC_JWKS_URL"):
+        Settings(
+            oidc_issuer="https://auth.example.com",
+            oidc_audience="untyped-api",
+            oidc_jwks_url="http://remote.example.com/jwks.json",
+        ).validate()
+
+    # Loopback HTTP remains valid for local testing/tunnels.
+    Settings(
+        oidc_issuer="http://127.0.0.1:9000",
+        oidc_audience="untyped-api",
+    ).validate()

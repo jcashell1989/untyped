@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -13,6 +13,7 @@ const KEYRING_SERVICE: &str = "untyped";
 const KEYRING_ACCOUNT: &str = "oidc-tokens";
 const TOKEN_SKEW_SECONDS: u64 = 30;
 const CALLBACK_TIMEOUT_SECONDS: u64 = 180;
+const MAX_CALLBACK_REQUEST_BYTES: u64 = 16 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredTokens {
@@ -23,6 +24,7 @@ struct StoredTokens {
 
 #[derive(Debug, Deserialize)]
 struct DiscoveryDocument {
+    issuer: String,
     authorization_endpoint: String,
     token_endpoint: String,
 }
@@ -123,49 +125,145 @@ fn parse_query_params(query: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+fn split_host_and_port<'a>(authority: &'a str, label: &str) -> Result<(&'a str, Option<u16>), String> {
+    if authority.is_empty() {
+        return Err(format!("{label} has an empty host"));
+    }
+    if authority.contains('@') {
+        return Err(format!("{label} must not embed userinfo credentials"));
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (ipv6, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| format!("{label} has an unclosed IPv6 host bracket"))?;
+        if ipv6.is_empty() {
+            return Err(format!("{label} has an empty IPv6 host"));
+        }
+        if tail.is_empty() {
+            return Ok((&authority[..=ipv6.len() + 1], None));
+        }
+        let port_str = tail
+            .strip_prefix(':')
+            .ok_or_else(|| format!("{label} has unexpected characters after IPv6 host"))?;
+        let port: u16 = port_str
+            .parse()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| format!("{label} has an invalid port '{port_str}'"))?;
+        return Ok((&authority[..=ipv6.len() + 1], Some(port)));
+    }
+
+    match authority.split_once(':') {
+        Some((host, port_str)) => {
+            if host.is_empty() || port_str.contains(':') {
+                return Err(format!("{label} has an invalid host:port '{authority}'"));
+            }
+            let port: u16 = port_str
+                .parse()
+                .ok()
+                .filter(|&p| p > 0)
+                .ok_or_else(|| format!("{label} has an invalid port '{port_str}'"))?;
+            Ok((host, Some(port)))
+        }
+        None => Ok((authority, None)),
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    matches!(lower.as_str(), "127.0.0.1" | "localhost" | "[::1]")
+}
+
+pub fn validate_secure_endpoint_url(url: &str, label: &str) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!("{label} must be a valid URL without control characters"));
+    }
+    let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err(format!(
+            "{label} must use https:// (or loopback http://), got {trimmed}"
+        ));
+    };
+
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let (host, _) = split_host_and_port(authority, label)?;
+    if !is_https && !is_loopback_host(host) {
+        return Err(format!(
+            "{label} must use https:// for non-loopback hosts, got {trimmed}"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_oidc_discovery(
+    expected_issuer: &str,
+    doc: DiscoveryDocument,
+) -> Result<DiscoveryDocument, String> {
+    let normalized_expected = expected_issuer.trim().trim_end_matches('/');
+    let normalized_actual = doc.issuer.trim().trim_end_matches('/');
+    if normalized_actual != normalized_expected {
+        return Err(format!(
+            "OIDC discovery issuer mismatch: expected '{normalized_expected}', got '{normalized_actual}'"
+        ));
+    }
+    validate_secure_endpoint_url(&doc.authorization_endpoint, "OIDC authorization_endpoint")?;
+    validate_secure_endpoint_url(&doc.token_endpoint, "OIDC token_endpoint")?;
+    Ok(doc)
+}
+
 fn parse_loopback_bind(redirect_uri: &str) -> Result<(String, String), String> {
-    let stripped = redirect_uri
+    let trimmed = redirect_uri.trim();
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || trimmed.contains(['?', '#'])
+    {
+        return Err(format!(
+            "redirect_uri must not contain query, fragment, or control characters: {redirect_uri}"
+        ));
+    }
+    let stripped = trimmed
         .strip_prefix("http://")
         .ok_or_else(|| format!("redirect_uri must start with http://, got {redirect_uri}"))?;
     let (host_port, path) = match stripped.split_once('/') {
         Some((hp, rest)) => (hp, format!("/{rest}")),
         None => (stripped, "/".to_string()),
     };
-    let host = host_port
-        .split_once(':')
-        .map(|(h, _)| h)
-        .unwrap_or(host_port);
-    if host != "127.0.0.1" && host != "localhost" {
+    let (host, port) = split_host_and_port(host_port, "redirect_uri")?;
+    if !is_loopback_host(host) {
         return Err(format!(
-            "redirect_uri must bind loopback (127.0.0.1 or localhost), got {host}"
+            "redirect_uri must bind loopback (127.0.0.1, localhost, or [::1]), got {host}"
         ));
     }
-    let bind_addr = if host_port.contains(':') {
-        host_port.to_string()
-    } else {
-        format!("{host_port}:80")
-    };
+    let bind_addr = format!("{host}:{}", port.unwrap_or(80));
     Ok((bind_addr, path))
 }
 
 fn http_agent() -> ureq::Agent {
     let cfg = ureq::config::Config::builder()
         .timeout_global(Some(Duration::from_secs(20)))
+        .max_redirects(0)
         .build();
     ureq::Agent::new_with_config(cfg)
 }
 
 fn discover_oidc(issuer: &str) -> Result<DiscoveryDocument, String> {
-    let base = issuer.trim_end_matches('/');
+    let validated = validate_secure_endpoint_url(issuer, "OIDC issuer")?;
+    let base = validated.trim_end_matches('/');
     let url = format!("{base}/.well-known/openid-configuration");
     let agent = http_agent();
     let mut resp = agent
         .get(&url)
         .call()
         .map_err(|err| format!("OIDC discovery failed ({url}): {err}"))?;
-    resp.body_mut()
+    let doc = resp
+        .body_mut()
         .read_json::<DiscoveryDocument>()
-        .map_err(|err| format!("invalid OIDC discovery JSON: {err}"))
+        .map_err(|err| format!("invalid OIDC discovery JSON: {err}"))?;
+    validate_oidc_discovery(base, doc)
 }
 
 fn keyring_entry() -> Result<keyring::Entry, String> {
@@ -207,6 +305,7 @@ pub fn has_stored_session() -> bool {
 }
 
 fn open_browser(url: &str) -> Result<(), String> {
+    validate_secure_endpoint_url(url, "authorization URL")?;
     #[cfg(target_os = "macos")]
     let mut cmd = {
         let mut c = Command::new("open");
@@ -249,12 +348,33 @@ fn wait_for_oauth_callback(
             Ok((mut stream, _)) => {
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                let mut reader = BufReader::new(&stream);
+                let mut reader = BufReader::new((&stream).take(MAX_CALLBACK_REQUEST_BYTES));
                 let mut request_line = String::new();
-                if reader.read_line(&mut request_line).is_err() {
+                if reader.read_line(&mut request_line).is_err() || !request_line.ends_with('\n') {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 414 URI Too Long\r\nContent-Length: 12\r\nConnection: close\r\n\r\nURI Too Long",
+                    );
                     continue;
                 }
-                let target = request_line.split_whitespace().nth(1).unwrap_or("");
+                // Drain remaining request headers within the bounded reader window.
+                loop {
+                    let mut hdr_line = String::new();
+                    match reader.read_line(&mut hdr_line) {
+                        Ok(0) => break,
+                        Ok(_) if hdr_line == "\r\n" || hdr_line == "\n" => break,
+                        Ok(_) => continue,
+                        Err(_) => break,
+                    }
+                }
+                let mut parts = request_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let target = parts.next().unwrap_or("");
+                if method != "GET" {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 18\r\nConnection: close\r\n\r\nMethod Not Allowed",
+                    );
+                    continue;
+                }
                 let (path, query) = target.split_once('?').unwrap_or((target, ""));
                 if path != expected_path {
                     let _ = stream.write_all(
@@ -472,8 +592,91 @@ mod tests {
             parse_loopback_bind("http://127.0.0.1:42137/callback").expect("valid loopback");
         assert_eq!(addr, "127.0.0.1:42137");
         assert_eq!(path, "/callback");
+
+        let (v6_addr, v6_path) =
+            parse_loopback_bind("http://[::1]:42137/callback").expect("valid ipv6 loopback");
+        assert_eq!(v6_addr, "[::1]:42137");
+        assert_eq!(v6_path, "/callback");
+
         assert!(parse_loopback_bind("http://example.com:42137/callback").is_err());
         assert!(parse_loopback_bind("https://127.0.0.1:42137/callback").is_err());
+        assert!(parse_loopback_bind("http://127.0.0.1:@evil.com:80/callback").is_err());
+        assert!(parse_loopback_bind("http://127.0.0.1:42137/callback?x=1").is_err());
+        assert!(parse_loopback_bind("http://127.0.0.1:99999/callback").is_err());
+    }
+
+    #[test]
+    fn validates_secure_endpoint_urls_and_oidc_discovery() {
+        assert!(validate_secure_endpoint_url("https://dictate.example.com", "gateway").is_ok());
+        assert!(validate_secure_endpoint_url("http://127.0.0.1:8000", "gateway").is_ok());
+        assert!(validate_secure_endpoint_url("http://localhost:8000", "gateway").is_ok());
+        assert!(validate_secure_endpoint_url("http://[::1]:8000", "gateway").is_ok());
+
+        assert!(validate_secure_endpoint_url("http://dictate.example.com", "gateway").is_err());
+        assert!(validate_secure_endpoint_url("file:///Applications/Calc.app", "auth").is_err());
+        assert!(validate_secure_endpoint_url("-aCalculator", "auth").is_err());
+        assert!(validate_secure_endpoint_url("https://user:pw@example.com", "auth").is_err());
+
+        let valid_doc = DiscoveryDocument {
+            issuer: "https://auth.example.com/".to_string(),
+            authorization_endpoint: "https://auth.example.com/authorize".to_string(),
+            token_endpoint: "https://auth.example.com/token".to_string(),
+        };
+        assert!(validate_oidc_discovery("https://auth.example.com", valid_doc).is_ok());
+
+        let wrong_issuer = DiscoveryDocument {
+            issuer: "https://other.example.com".to_string(),
+            authorization_endpoint: "https://auth.example.com/authorize".to_string(),
+            token_endpoint: "https://auth.example.com/token".to_string(),
+        };
+        assert!(validate_oidc_discovery("https://auth.example.com", wrong_issuer).is_err());
+
+        let bad_scheme = DiscoveryDocument {
+            issuer: "https://auth.example.com".to_string(),
+            authorization_endpoint: "file:///System/Applications/Calculator.app".to_string(),
+            token_endpoint: "https://auth.example.com/token".to_string(),
+        };
+        assert!(validate_oidc_discovery("https://auth.example.com", bad_scheme).is_err());
+
+        let cleartext_token = DiscoveryDocument {
+            issuer: "https://auth.example.com".to_string(),
+            authorization_endpoint: "https://auth.example.com/authorize".to_string(),
+            token_endpoint: "http://auth.example.com/token".to_string(),
+        };
+        assert!(validate_oidc_discovery("https://auth.example.com", cleartext_token).is_err());
+    }
+
+    #[test]
+    fn oauth_callback_bounds_oversized_requests_and_rejects_non_get() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let client_thread = std::thread::spawn(move || {
+            // 1. Oversized unterminated line (>16 KiB) must be rejected without crashing.
+            let mut s1 = std::net::TcpStream::connect(addr).expect("connect 1");
+            let _ = s1.write_all(&vec![b'A'; 20 * 1024]);
+            let _ = s1.shutdown(std::net::Shutdown::Write);
+            let mut resp1 = String::new();
+            let _ = s1.read_to_string(&mut resp1);
+            assert!(resp1.starts_with("HTTP/1.1 414"));
+
+            // 2. Non-GET method must return 405 and keep waiting.
+            let mut s2 = std::net::TcpStream::connect(addr).expect("connect 2");
+            let _ = s2.write_all(b"POST /callback?code=abc&state=st1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            let mut resp2 = String::new();
+            let _ = s2.read_to_string(&mut resp2);
+            assert!(resp2.starts_with("HTTP/1.1 405"));
+
+            // 3. Valid GET callback succeeds.
+            let mut s3 = std::net::TcpStream::connect(addr).expect("connect 3");
+            let _ = s3.write_all(b"GET /callback?code=good_code&state=st1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            let mut resp3 = String::new();
+            let _ = s3.read_to_string(&mut resp3);
+            assert!(resp3.starts_with("HTTP/1.1 200"));
+        });
+
+        let code = wait_for_oauth_callback(&listener, "/callback", "st1").expect("callback code");
+        assert_eq!(code, "good_code");
+        client_thread.join().expect("client thread");
     }
 
     #[test]

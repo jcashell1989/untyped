@@ -186,7 +186,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 println!("{text}");
             }
             ConfigAction::SetGateway { url } => {
-                cfg.gateway_url = url.trim_end_matches('/').to_string();
+                let validated = auth::validate_secure_endpoint_url(&url, "gateway_url")?;
+                cfg.gateway_url = validated.trim_end_matches('/').to_string();
                 let saved = cfg.save()?;
                 println!("Updated gateway_url in {}", saved.display());
             }
@@ -195,7 +196,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 client_id,
                 audience,
             } => {
-                cfg.oidc_issuer = issuer.trim_end_matches('/').to_string();
+                let validated = auth::validate_secure_endpoint_url(&issuer, "oidc_issuer")?;
+                cfg.oidc_issuer = validated.trim_end_matches('/').to_string();
                 cfg.oidc_client_id = client_id;
                 cfg.oidc_audience = audience;
                 let saved = cfg.save()?;

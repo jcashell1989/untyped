@@ -122,14 +122,19 @@ in
         cfg_path="${configPath}"
         cfg_dir="$(dirname "$cfg_path")"
         if [ -z "''${DRY_RUN:-}" ]; then
-          mkdir -p "$cfg_dir"
+          if [ -L "$cfg_dir" ]; then
+            echo "error: refusing symlinked Untyped config directory $cfg_dir" >&2
+            exit 1
+          fi
+          mkdir -m 0700 -p "$cfg_dir"
+          chmod 700 "$cfg_dir"
           tmp="$(mktemp "$cfg_dir/.config.json.XXXXXX")"
-          if [ -f "$cfg_path" ] && ${pkgs.jq}/bin/jq -e 'type == "object"' "$cfg_path" >/dev/null 2>&1; then
+          chmod 600 "$tmp"
+          if [ -f "$cfg_path" ] && [ ! -L "$cfg_path" ] && ${pkgs.jq}/bin/jq -e 'type == "object"' "$cfg_path" >/dev/null 2>&1; then
             ${pkgs.jq}/bin/jq -s '.[0] * .[1]' "$cfg_path" "${settingsJson}" > "$tmp"
           else
             ${pkgs.jq}/bin/jq '.' "${settingsJson}" > "$tmp"
           fi
-          chmod 600 "$tmp"
           if [ ! -f "$cfg_path" ] || [ -L "$cfg_path" ] || ! cmp -s "$tmp" "$cfg_path"; then
             mv -f "$tmp" "$cfg_path"
             ${lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''

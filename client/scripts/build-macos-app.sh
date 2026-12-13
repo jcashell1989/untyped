@@ -30,6 +30,21 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 1
 fi
 
+if [[ ! "${BUNDLE_ID}" =~ ^[A-Za-z0-9.-]+$ ]]; then
+  echo "error: invalid --bundle-id '${BUNDLE_ID}' (expected [A-Za-z0-9.-]+)" >&2
+  exit 2
+fi
+
+if [[ "${APP_DIR}" == *"&"* || "${APP_DIR}" == *"<"* || "${APP_DIR}" == *">"* ]]; then
+  echo "error: --app-dir must not contain XML special characters (<, >, &)" >&2
+  exit 2
+fi
+
+if [[ -L "${APP_DIR}" ]]; then
+  echo "error: refusing to install over symlinked app path ${APP_DIR}" >&2
+  exit 1
+fi
+
 echo "Building release binary..."
 (cd "${CLIENT_DIR}" && cargo build --release)
 
@@ -73,6 +88,10 @@ echo "Installed signed app bundle at ${APP_DIR}"
 
 if [[ "${INSTALL_LAUNCH_AGENT}" == "true" ]]; then
   PLIST_PATH="${HOME}/Library/LaunchAgents/${BUNDLE_ID}.plist"
+  if [[ -L "${PLIST_PATH}" ]]; then
+    echo "error: refusing to overwrite symlinked LaunchAgent ${PLIST_PATH}" >&2
+    exit 1
+  fi
   mkdir -p "${HOME}/Library/LaunchAgents"
   cat > "${PLIST_PATH}" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -95,6 +114,7 @@ if [[ "${INSTALL_LAUNCH_AGENT}" == "true" ]]; then
 </dict>
 </plist>
 EOF
+  plutil -lint "${PLIST_PATH}" >/dev/null
   launchctl bootout "gui/$(id -u)" "${PLIST_PATH}" 2>/dev/null || true
   launchctl bootstrap "gui/$(id -u)" "${PLIST_PATH}"
   echo "Loaded LaunchAgent ${PLIST_PATH}"

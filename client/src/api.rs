@@ -90,6 +90,7 @@ fn post_dictate(
     let url = format!("{}/v1/dictate", gateway_url.trim_end_matches('/'));
     let cfg = ureq::config::Config::builder()
         .timeout_global(Some(Duration::from_secs(30)))
+        .max_redirects(0)
         .build();
     let agent = ureq::Agent::new_with_config(cfg);
     let mut resp = agent
@@ -108,6 +109,7 @@ pub fn dictate_wav(
     if wav_bytes.len() <= 44 {
         return Err("recording is empty".to_string());
     }
+    let gateway_url = auth::validate_secure_endpoint_url(&cfg.gateway_url, "gateway_url")?;
 
     let mut rand_bytes = [0u8; 12];
     getrandom::fill(&mut rand_bytes)
@@ -121,11 +123,11 @@ pub fn dictate_wav(
     let body = build_multipart_body(&boundary, wav_bytes, opts);
 
     let token = auth::get_valid_access_token(cfg, false)?;
-    match post_dictate(&cfg.gateway_url, &token, &content_type, &body) {
+    match post_dictate(&gateway_url, &token, &content_type, &body) {
         Ok(resp) => Ok(resp),
         Err(ureq::Error::StatusCode(401)) => {
             let refreshed = auth::get_valid_access_token(cfg, true)?;
-            post_dictate(&cfg.gateway_url, &refreshed, &content_type, &body)
+            post_dictate(&gateway_url, &refreshed, &content_type, &body)
                 .map_err(|err| format!("dictation failed after token refresh: {err}"))
         }
         Err(err) => Err(format!("dictation request failed: {err}")),
@@ -133,10 +135,12 @@ pub fn dictate_wav(
 }
 
 pub fn check_gateway_health(cfg: &ClientConfig) -> Result<String, String> {
-    let url = format!("{}/readyz", cfg.gateway_url.trim_end_matches('/'));
+    let gateway_url = auth::validate_secure_endpoint_url(&cfg.gateway_url, "gateway_url")?;
+    let url = format!("{}/readyz", gateway_url.trim_end_matches('/'));
     let agent = ureq::Agent::new_with_config(
         ureq::config::Config::builder()
             .timeout_global(Some(Duration::from_secs(5)))
+            .max_redirects(0)
             .build(),
     );
     let mut resp = agent
@@ -225,5 +229,22 @@ mod tests {
         }"#;
         let parsed: DictateResponse = serde_json::from_str(enabled).expect("enabled");
         assert_eq!(parsed.cleanup_backend.as_deref(), Some("openai:qwen3-4b"));
+    }
+
+    #[test]
+    fn rejects_cleartext_remote_gateway_url_before_network() {
+        let cfg = ClientConfig {
+            gateway_url: "http://dictate.example.com".to_string(),
+            ..Default::default()
+        };
+        let opts = DictateOptions {
+            style: None,
+            app_name: None,
+            emphasis: true,
+            preserve_terms: Vec::new(),
+        };
+        let wav = vec![0u8; 100];
+        let err = dictate_wav(&cfg, &wav, &opts).expect_err("must reject cleartext remote http");
+        assert!(err.contains("https://"));
     }
 }

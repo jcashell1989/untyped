@@ -13,8 +13,14 @@ Group=untyped
 Restart=always
 RestartSec=3
 MemoryMax=1G
+UMask=0077
 PrivateTmp=yes
 ProtectHome=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
 NoNewPrivileges=yes
 
 [Install]

@@ -192,3 +192,17 @@ def test_jwks_gate_tls_context_verifies_strictly() -> None:
     assert context.verify_mode is ssl.CERT_REQUIRED
     assert context.check_hostname is True
     assert context.verify_flags & ssl.VERIFY_X509_STRICT
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "file:///etc/passwd",
+        "ftp://auth.example.com/jwks.json",
+        "http://auth.example.com/jwks.json",
+        "https://user:secret@auth.example.com/jwks.json",
+    ],
+)
+def test_jwks_gate_rejects_unsafe_url_schemes(bad_url: str) -> None:
+    with pytest.raises(jwks_gate.KeySetUnavailable):
+        jwks_gate.fetch_jwks(bad_url)

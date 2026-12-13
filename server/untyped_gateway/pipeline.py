@@ -8,9 +8,11 @@ import json
 import math
 import os
 import re
+import stat
 import struct
 import sys
 import wave
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -114,6 +116,29 @@ _CLEANUP_FEW_SHOT: tuple[tuple[str, str], ...] = (
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
 # Any existing Markdown code/emphasis marker (while allowing snake_case identifiers).
 _EXISTING_MARKDOWN_RE = re.compile(r"[`*~]|(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+MAX_PRESERVE_TERMS = 128
+MAX_PRESERVE_TERM_CHARS = 128
+
+
+def sanitize_preserve_terms(terms: Iterable[str]) -> tuple[str, ...]:
+    """Strip control characters/newlines and bound custom vocabulary list size."""
+    cleaned_terms: list[str] = []
+    seen: set[str] = set()
+    for raw in terms:
+        if not isinstance(raw, str):
+            continue
+        collapsed = " ".join(_CONTROL_CHARS_RE.sub(" ", raw).replace(",", " ").split())
+        if not collapsed:
+            continue
+        bounded = collapsed[:MAX_PRESERVE_TERM_CHARS]
+        if bounded not in seen:
+            seen.add(bounded)
+            cleaned_terms.append(bounded)
+            if len(cleaned_terms) >= MAX_PRESERVE_TERMS:
+                break
+    return tuple(cleaned_terms)
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,7 +241,8 @@ def resolve_style(
 
 
 def _normalize_emphasis_word(raw_word: str) -> str:
-    return raw_word.strip().strip("*`.,!?;:\"'")
+    collapsed = " ".join(_CONTROL_CHARS_RE.sub(" ", raw_word).split())
+    return collapsed.strip().strip("*`.,!?;:\"'")
 
 
 def format_prosody_candidates(
@@ -341,8 +367,8 @@ class DictationPipeline:
         *,
         preserve_terms: tuple[str, ...] = (),
     ) -> str:
-        merged_terms = tuple(
-            dict.fromkeys((*self.settings.cleanup_preserve_terms, *preserve_terms))
+        merged_terms = sanitize_preserve_terms(
+            (*self.settings.cleanup_preserve_terms, *preserve_terms)
         )
         form_data: dict[str, str] = {"response_format": "json"}
         if merged_terms:
@@ -456,6 +482,8 @@ class DictationPipeline:
         prosody: ProsodyHints | None,
         emphasis: bool = True,
     ) -> tuple[str, str, tuple[str, ...], bool]:
+        safe_terms = sanitize_preserve_terms(preserve_terms)
+        safe_transcript = " ".join(_CONTROL_CHARS_RE.sub(" ", transcript).split())
         rising_q = bool(
             prosody
             and prosody.question_prob is not None
@@ -470,11 +498,11 @@ class DictationPipeline:
             )
             user_msg = (
                 f"Style: {style}\n"
-                f"Dictionary: {', '.join(preserve_terms)}\n"
+                f"Dictionary: {', '.join(safe_terms)}\n"
                 f"RisingQuestion: {'yes' if rising_q else 'no'}\n"
                 f"Emphasis: {'on' if effective_emphasis else 'off'}\n"
                 f"ProsodyCandidates: {candidates}\n"
-                f"Dictation: {transcript}"
+                f"Dictation: {safe_transcript}"
             )
             messages: list[dict[str, str]] = [
                 {"role": "system", "content": _CLEANUP_LORA_SYSTEM_PROMPT},
@@ -483,9 +511,9 @@ class DictationPipeline:
         else:
             user_msg = (
                 f"Style: {style}\n"
-                f"Dictionary: {', '.join(preserve_terms)}\n"
+                f"Dictionary: {', '.join(safe_terms)}\n"
                 f"RisingQuestion: {'yes' if rising_q else 'no'}\n"
-                f"Dictation: {transcript}"
+                f"Dictation: {safe_transcript}"
             )
             messages = [{"role": "system", "content": _CLEANUP_SYSTEM_PROMPT}]
             for example_user, example_assistant in _CLEANUP_FEW_SHOT:
@@ -553,8 +581,8 @@ class DictationPipeline:
         effective_style = style or self.settings.cleanup_style
         if effective_style == "raw" or not self.settings.cleanup_url:
             return transcript, None, (), False
-        merged_terms = tuple(
-            dict.fromkeys((*self.settings.cleanup_preserve_terms, *preserve_terms))
+        merged_terms = sanitize_preserve_terms(
+            (*self.settings.cleanup_preserve_terms, *preserve_terms)
         )
         try:
             if self.settings.cleanup_backend == "openai":
@@ -687,9 +715,32 @@ class DictationPipeline:
 
 
 def _write_private_file(path: Path, data: bytes) -> None:
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
     with os.fdopen(fd, "wb") as handle:
         handle.write(data)
+
+
+def _harden_capture_dir(target_dir: Path) -> bool:
+    if target_dir.is_symlink():
+        return False
+    target_dir.mkdir(parents=True, exist_ok=True)
+    if target_dir.is_symlink() or not target_dir.is_dir():
+        return False
+    dir_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    dir_fd = os.open(target_dir, dir_flags)
+    try:
+        st = os.fstat(dir_fd)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            return False
+        os.fchmod(dir_fd, 0o700)
+    finally:
+        os.close(dir_fd)
+    return True
 
 
 def capture_dictation(
@@ -706,21 +757,23 @@ def capture_dictation(
         not capture_dir
         or max_clips <= 0
         or not audio
+        or not _REQUEST_ID_RE.fullmatch(request_id)
         or SILENT_AUDIO_WARNING in result.warnings
     ):
         return False
     target_dir = Path(capture_dir)
-    if target_dir.is_symlink():
+    if not _harden_capture_dir(target_dir):
         return False
-    target_dir.mkdir(parents=True, exist_ok=True)
-    if target_dir.is_symlink() or not target_dir.is_dir():
-        return False
-    os.chmod(target_dir, 0o700)
 
     existing = sum(1 for _ in target_dir.glob("*.wav"))
     if existing >= max_clips:
         return False
 
+    safe_app_name = (
+        _CONTROL_CHARS_RE.sub(" ", app_name).strip()[:256]
+        if isinstance(app_name, str) and app_name.strip()
+        else None
+    )
     now = datetime.now(UTC)
     stem = f"{now.strftime('%Y%m%dT%H%M%SZ')}-{request_id}"
     wav_path = target_dir / f"{stem}.wav"
@@ -730,7 +783,7 @@ def capture_dictation(
         "request_id": request_id,
         "timestamp_utc": now.isoformat(),
         "style": result.style,
-        "app_name": app_name,
+        "app_name": safe_app_name,
         "raw_text": result.raw_text,
         "text": result.text,
         "cleanup_backend": result.cleanup_backend,

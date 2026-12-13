@@ -1,5 +1,5 @@
 use std::fs::{self, DirBuilder, Permissions};
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -620,12 +620,15 @@ fn spawn_socket_server(controller: Arc<DictationController>) -> Result<thread::J
             let Ok(mut stream) = incoming else {
                 continue;
             };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
             let mut line = String::new();
             let read_ok = {
-                let mut reader = BufReader::new(&stream);
+                let mut reader = BufReader::new((&stream).take(4096));
                 reader.read_line(&mut line).is_ok()
             };
-            if !read_ok {
+            if !read_ok || !line.ends_with('\n') {
+                let _ = writeln!(stream, "ERR invalid or unterminated command");
                 continue;
             }
             let cmd = line.trim();

@@ -66,7 +66,7 @@ in
     user = lib.mkOption {
       type = lib.types.str;
       default = config.system.primaryUser;
-      description = "macOS user owning Untyped.app and its log directory.";
+      description = "macOS user running the LaunchAgent and owning its config and log directories.";
     };
 
     appDir = lib.mkOption {
@@ -76,7 +76,7 @@ in
     };
 
     bundleIdentifier = lib.mkOption {
-      type = lib.types.str;
+      type = lib.types.strMatching "^[A-Za-z0-9.-]+$";
       default = "dev.untyped.client";
       description = "CFBundleIdentifier and launchd agent label.";
     };
@@ -115,51 +115,77 @@ in
       untypedCli
     ];
 
-    # Keep /Applications/Untyped.app outside /nix/store and only re-sign when
-    # the binary or Info.plist actually changes so macOS TCC grants (Microphone,
-    # Accessibility, Input Monitoring) survive unrelated nix-darwin rebuilds.
+    # Keep /Applications/Untyped.app outside /nix/store, owned by root:wheel so
+    # unprivileged processes cannot tamper with a TCC-privileged binary or plant
+    # symlinks for root activation scripts, and only re-sign when the Nix source
+    # stamp changes so macOS TCC grants survive unrelated nix-darwin rebuilds.
     system.activationScripts.preActivation.text = lib.mkAfter ''
-      mkdir -p "$(dirname "${cfg.logPath}")"
-      chown "${cfg.user}:staff" "$(dirname "${cfg.logPath}")"
+      untyped_app=${lib.escapeShellArg cfg.appDir}
+      untyped_bin="$untyped_app/Contents/MacOS/untyped"
+      untyped_plist="$untyped_app/Contents/Info.plist"
+      untyped_stamp=${lib.escapeShellArg appStampPath}
+      untyped_user=${lib.escapeShellArg cfg.user}
+      untyped_log_dir="$(dirname ${lib.escapeShellArg cfg.logPath})"
+
+      /usr/bin/sudo -u "$untyped_user" /bin/mkdir -p "$untyped_log_dir"
 
       untyped_app_changed=0
       untyped_config_changed=0
-      if [ ! -f "${appBin}" ] || [ ! -f "${cfg.appDir}/Contents/Info.plist" ] || [ ! -f "${appStampPath}" ] || ! cmp -s "${appStamp}" "${appStampPath}"; then
+      if [ -L "$untyped_app" ] || [ -L "$untyped_app/Contents" ] || [ -L "$untyped_app/Contents/MacOS" ] || [ -L "$untyped_app/Contents/Resources" ] || [ -L "$untyped_bin" ] || [ -L "$untyped_plist" ] || [ -L "$untyped_stamp" ]; then
+        untyped_app_changed=1
+      elif [ ! -O "$untyped_app" ] || [ ! -f "$untyped_bin" ] || [ ! -O "$untyped_bin" ] || [ ! -f "$untyped_plist" ] || [ ! -O "$untyped_plist" ] || [ ! -f "$untyped_stamp" ] || [ ! -O "$untyped_stamp" ] || ! cmp -s "${appStamp}" "$untyped_stamp"; then
         untyped_app_changed=1
       fi
 
       if [ "$untyped_app_changed" = "1" ]; then
-        mkdir -p "${cfg.appDir}/Contents/MacOS" "${cfg.appDir}/Contents/Resources"
-        install -m 0755 "${cfg.package}/bin/untyped" "${appBin}"
-        install -m 0644 "${infoPlist}" "${cfg.appDir}/Contents/Info.plist"
-        install -m 0644 "${appStamp}" "${appStampPath}"
-        chown -R "${cfg.user}:staff" "${cfg.appDir}"
-        /usr/bin/codesign --force --deep --sign - "${cfg.appDir}"
+        /bin/mkdir -p "$(dirname "$untyped_app")"
+        tmp_app="$(/usr/bin/mktemp -d "$untyped_app.tmp.XXXXXX")"
+        /usr/bin/install -d -m 0755 -o root -g wheel "$tmp_app/Contents/MacOS" "$tmp_app/Contents/Resources"
+        /usr/bin/install -m 0755 -o root -g wheel "${cfg.package}/bin/untyped" "$tmp_app/Contents/MacOS/untyped"
+        /usr/bin/install -m 0644 -o root -g wheel "${infoPlist}" "$tmp_app/Contents/Info.plist"
+        /usr/bin/install -m 0644 -o root -g wheel "${appStamp}" "$tmp_app/Contents/Resources/nix-source"
+        /usr/bin/codesign --force --deep --sign - "$tmp_app"
+        /bin/rm -rf -- "$untyped_app"
+        /bin/mv "$tmp_app" "$untyped_app"
       fi
 
       ${lib.optionalString (cfg.settings != { }) ''
-        untyped_cfg_path="${configPath}"
-        untyped_cfg_dir="$(dirname "$untyped_cfg_path")"
-        mkdir -p "$untyped_cfg_dir"
-        chown "${cfg.user}:staff" "$untyped_cfg_dir"
-        untyped_tmp="$(mktemp "$untyped_cfg_dir/.config.json.XXXXXX")"
-        if [ -f "$untyped_cfg_path" ] && ${pkgs.jq}/bin/jq -e 'type == "object"' "$untyped_cfg_path" >/dev/null 2>&1; then
-          ${pkgs.jq}/bin/jq -s '.[0] * .[1]' "$untyped_cfg_path" "${settingsJson}" > "$untyped_tmp"
-        else
-          ${pkgs.jq}/bin/jq '.' "${settingsJson}" > "$untyped_tmp"
-        fi
-        chown "${cfg.user}:staff" "$untyped_tmp"
-        chmod 600 "$untyped_tmp"
-        if [ ! -f "$untyped_cfg_path" ] || [ -L "$untyped_cfg_path" ] || ! cmp -s "$untyped_tmp" "$untyped_cfg_path"; then
-          mv -f "$untyped_tmp" "$untyped_cfg_path"
+        if /usr/bin/sudo -u "$untyped_user" /bin/sh -eu -c '
+          untyped_cfg_path="$1"
+          settings_json="$2"
+          jq_bin="$3"
+          untyped_cfg_dir="$(dirname "$untyped_cfg_path")"
+          if [ -L "$untyped_cfg_dir" ]; then
+            echo "error: refusing symlinked Untyped config directory $untyped_cfg_dir" >&2
+            exit 1
+          fi
+          mkdir -m 0700 -p "$untyped_cfg_dir"
+          chmod 700 "$untyped_cfg_dir"
+          untyped_tmp="$(mktemp "$untyped_cfg_dir/.config.json.XXXXXX")"
+          chmod 600 "$untyped_tmp"
+          if [ -f "$untyped_cfg_path" ] && [ ! -L "$untyped_cfg_path" ] && "$jq_bin" -e "type == \"object\"" "$untyped_cfg_path" >/dev/null 2>&1; then
+            "$jq_bin" -s ".[0] * .[1]" "$untyped_cfg_path" "$settings_json" > "$untyped_tmp"
+          else
+            "$jq_bin" "." "$settings_json" > "$untyped_tmp"
+          fi
+          if [ ! -f "$untyped_cfg_path" ] || [ -L "$untyped_cfg_path" ] || ! cmp -s "$untyped_tmp" "$untyped_cfg_path"; then
+            mv -f "$untyped_tmp" "$untyped_cfg_path"
+            exit 0
+          fi
+          rm -f "$untyped_tmp"
+          exit 10
+        ' _ ${lib.escapeShellArg configPath} "${settingsJson}" "${pkgs.jq}/bin/jq"; then
           untyped_config_changed=1
         else
-          rm -f "$untyped_tmp"
+          rc=$?
+          if [ "$rc" -ne 10 ]; then
+            exit "$rc"
+          fi
         fi
       ''}
 
       if [ "$untyped_app_changed" = "1" ] || [ "$untyped_config_changed" = "1" ]; then
-        uid="$(/usr/bin/id -u "${cfg.user}")"
+        uid="$(/usr/bin/id -u "$untyped_user")"
         /bin/launchctl kickstart -k "gui/$uid/${cfg.bundleIdentifier}" 2>/dev/null || true
       fi
     '';

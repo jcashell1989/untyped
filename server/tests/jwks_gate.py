@@ -28,6 +28,7 @@ import os
 import ssl
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Mapping
 
@@ -35,10 +36,27 @@ from jwt.algorithms import ECAlgorithm, RSAAlgorithm
 from jwt.exceptions import InvalidKeyError
 
 TIMEOUT_SECONDS = 10
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 class KeySetUnavailable(RuntimeError):
     """The configured key set could not be fetched or is not usable."""
+
+
+def _validate_jwks_url(url: str) -> None:
+    parsed = urllib.parse.urlsplit(url.strip())
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in {"https", "http"} or not host:
+        raise KeySetUnavailable(
+            f"{url}: unsupported URL scheme (expected https:// or loopback http://)"
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise KeySetUnavailable(f"{url}: embedded userinfo credentials are not allowed")
+    if scheme == "http" and host not in _LOOPBACK_HOSTS:
+        raise KeySetUnavailable(
+            f"{url}: cleartext http:// is only permitted for loopback hosts"
+        )
 
 
 def _tls_context() -> ssl.SSLContext:
@@ -51,6 +69,7 @@ def _tls_context() -> ssl.SSLContext:
 
 def fetch_jwks(url: str) -> dict[str, object]:
     """Fetch ``url`` and require a JSON object using urllib redirect handling."""
+    _validate_jwks_url(url)
     request = urllib.request.Request(url, headers={"Accept": "application/json"})
     # The HTTPS handler verifies TLS as configured, including redirects.
     opener = urllib.request.build_opener(

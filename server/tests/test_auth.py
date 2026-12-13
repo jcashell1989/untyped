@@ -162,3 +162,23 @@ def test_key_id_absent_from_key_set_is_401(jwks: tuple[Any, _JwksServer]) -> Non
     with pytest.raises(HTTPException) as raised:
         verifier.verify(token)
     assert raised.value.status_code == 401
+
+
+def test_rejects_oversized_tokens_and_insecure_jwks_urls(
+    jwks: tuple[Any, _JwksServer],
+) -> None:
+    private_key, server = jwks
+    verifier = TokenVerifier(_settings(server.url))
+    with pytest.raises(HTTPException) as oversized:
+        verifier.verify("a" * (20 * 1024))
+    assert oversized.value.status_code == 401
+
+    bad_scheme_verifier = TokenVerifier(_settings("file:///etc/passwd"))
+    with pytest.raises(HTTPException) as bad_scheme:
+        bad_scheme_verifier.verify(_token(private_key))
+    assert bad_scheme.value.status_code == 503
+
+    cleartext_verifier = TokenVerifier(_settings("http://remote.example.com/jwks.json"))
+    with pytest.raises(HTTPException) as cleartext:
+        cleartext_verifier.verify(_token(private_key))
+    assert cleartext.value.status_code == 503

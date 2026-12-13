@@ -598,6 +598,30 @@ def test_capture_dictation_writes_private_files_and_respects_cap(
     )
     assert len(list(harvest.glob("*.wav"))) == 1
 
+    # Path traversal request_id and symlinked capture directory must be rejected.
+    assert (
+        capture_dictation(
+            str(tmp_path / "harvest2"),
+            10,
+            request_id="../escape",
+            audio=b"RIFF",
+            result=result,
+        )
+        is False
+    )
+    sym_capture = tmp_path / "sym_capture"
+    sym_capture.symlink_to(harvest)
+    assert (
+        capture_dictation(
+            str(sym_capture),
+            10,
+            request_id="r3",
+            audio=b"RIFF",
+            result=result,
+        )
+        is False
+    )
+
 
 def test_format_prosody_candidates_ranks_and_filters() -> None:
     assert format_prosody_candidates(None) == "none"

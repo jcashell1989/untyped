@@ -21,9 +21,11 @@ from fastapi import HTTPException, Request
 from jwt import PyJWKClient
 from jwt.exceptions import PyJWKClientConnectionError
 
-from .config import Settings
+from .config import Settings, validate_auth_url
 
 CLOCK_LEEWAY_SECONDS = 30
+ALLOWED_JWT_ALGORITHMS = ("RS256", "ES256")
+MAX_BEARER_TOKEN_LENGTH = 16 * 1024
 
 
 class TokenVerifier:
@@ -34,6 +36,14 @@ class TokenVerifier:
 
     def _client(self) -> PyJWKClient:
         url = self.settings.jwks_url
+        try:
+            if self.settings.oidc_issuer:
+                validate_auth_url(self.settings.oidc_issuer, field_name="OIDC_ISSUER")
+            validate_auth_url(url, field_name="OIDC_JWKS_URL")
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=503, detail="OIDC authentication is misconfigured"
+            ) from exc
         if self._jwks_client is None or self._last_jwks_url != url:
             self._jwks_client = PyJWKClient(
                 url,
@@ -50,8 +60,24 @@ class TokenVerifier:
         self._last_jwks_url = None
 
     def _decode_token(self, token: str) -> dict[str, Any]:
+        if len(token) > MAX_BEARER_TOKEN_LENGTH:
+            raise HTTPException(
+                status_code=401, detail="Invalid or unverifiable access token"
+            )
         try:
-            signing_key = self._client().get_signing_key_from_jwt(token).key
+            unverified_header = jwt.get_unverified_header(token)
+        except jwt.PyJWTError as exc:
+            raise HTTPException(
+                status_code=401, detail="Invalid or unverifiable access token"
+            ) from exc
+        token_alg = unverified_header.get("alg")
+        if token_alg not in ALLOWED_JWT_ALGORITHMS:
+            raise HTTPException(
+                status_code=401, detail="Invalid or unverifiable access token"
+            )
+
+        try:
+            jwk = self._client().get_signing_key_from_jwt(token)
         except PyJWKClientConnectionError as exc:
             # The key set could not be fetched at all: availability, not a
             # token verdict. Drop the client so the next request refetches.
@@ -64,11 +90,28 @@ class TokenVerifier:
             raise HTTPException(
                 status_code=401, detail="Invalid or unverifiable access token"
             ) from exc
+
+        if jwk.public_key_use not in (None, "sig"):
+            raise HTTPException(
+                status_code=401, detail="Invalid or unverifiable access token"
+            )
+        jwk_data = getattr(jwk, "_jwk_data", None)
+        declared_alg = (
+            jwk_data.get("alg")
+            if isinstance(jwk_data, dict)
+            else getattr(jwk, "algorithm_name", None)
+        )
+        if declared_alg is not None and declared_alg != token_alg:
+            raise HTTPException(
+                status_code=401, detail="Invalid or unverifiable access token"
+            )
+        signing_key = jwk.key
+
         try:
             claims = jwt.decode(
                 token,
                 signing_key,
-                algorithms=["RS256", "ES256"],
+                algorithms=[token_alg],
                 audience=self.settings.oidc_audience,
                 issuer=self.settings.oidc_issuer,
                 options={"require": ["exp", "iat", "iss", "aud", "sub"]},

@@ -273,6 +273,14 @@ assert.equal(exported.items[0].is_question, true);
 
 const md = sandbox.buildMarkdownSheet();
 assert.ok(md.includes("- [clip_ws] Line one Line *two*?"));
+
+// 3. Prototype-polluting keys in localStorage or unvalidated clip_ids cannot pollute clipState.
+const pollutedRaw = '{"__proto__":{"text":"HACKED","reviewed":true},"valid_1":{"text":"Safe","reviewed":true}}';
+sandbox.localStorage.getItem = () => pollutedRaw;
+vm.runInContext(`state = loadState();`, sandbox);
+assert.equal(sandbox.clipState({ clip_id: "unseen_clip", text: "Original" }).text, "Original");
+assert.equal(sandbox.clipState({ clip_id: "unseen_clip", text: "Original" }).reviewed, false);
+assert.equal(sandbox.clipState({ clip_id: "valid_1", text: "Original" }).text, "Safe");
 """,
         encoding="utf-8",
     )

@@ -5,6 +5,27 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import dataclass
+from urllib.parse import urlsplit
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def validate_auth_url(url: str, *, field_name: str = "URL") -> str:
+    """Require HTTPS for OIDC/JWKS endpoints, allowing HTTP only on loopback."""
+    parsed = urlsplit(url.strip())
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in {"https", "http"} or not host:
+        raise ValueError(
+            f"{field_name} must be an https:// (or loopback http://) URL, got {url!r}"
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"{field_name} must not embed userinfo credentials")
+    if scheme == "http" and host not in _LOOPBACK_HOSTS:
+        raise ValueError(
+            f"{field_name} must use https:// for non-loopback hosts, got {url!r}"
+        )
+    return url.strip()
 
 
 def _bool_env(name: str, default: bool = False) -> bool:
@@ -132,14 +153,24 @@ class Settings:
         )
 
     def validate(self) -> None:
+        if self.allow_insecure_dev_auth and self.environment not in {
+            "development",
+            "test",
+        }:
+            raise ValueError(
+                "ALLOW_INSECURE_DEV_AUTH cannot be enabled outside development or test"
+            )
         dev_bypass = self.allow_insecure_dev_auth and self.environment in {
             "development",
             "test",
         }
-        if not dev_bypass and (not self.oidc_issuer or not self.oidc_audience):
-            raise ValueError(
-                "OIDC_ISSUER and OIDC_AUDIENCE are required unless explicit dev auth is enabled"
-            )
+        if not dev_bypass:
+            if not self.oidc_issuer or not self.oidc_audience:
+                raise ValueError(
+                    "OIDC_ISSUER and OIDC_AUDIENCE are required unless explicit dev auth is enabled"
+                )
+            validate_auth_url(self.oidc_issuer, field_name="OIDC_ISSUER")
+            validate_auth_url(self.jwks_url, field_name="OIDC_JWKS_URL")
 
     @property
     def jwks_url(self) -> str:
