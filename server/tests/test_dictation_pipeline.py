@@ -961,3 +961,48 @@ def test_apply_emphasis_handles_contractions_and_reordered_clauses() -> None:
         )
         == "We deploy tomorrow."
     )
+
+    # Hyphenated compound word preserves emphasis when it aligns unambiguously.
+    hyphen_scores = (
+        {"word": "We", "score": 0.08, "stressed": False},
+        {"word": "need", "score": 0.12, "stressed": False},
+        {"word": "real-time", "score": 0.93, "stressed": True},
+        {"word": "alerts", "score": 0.15, "stressed": False},
+    )
+    assert (
+        apply_emphasis(
+            "We need real-time alerts.",
+            ("real-time",),
+            (("real-time", 0),),
+            raw_text="We need real-time alerts",
+            word_scores=hyphen_scores,
+        )
+        == "We need *real-time* alerts."
+    )
+
+    # Long repetitive transcript: only the uniquely stressed occurrence gets emphasized.
+    repeated_words = (
+        ["check"] * 4
+        + ["the", "logs", "now"]
+        + ["check"] * 4
+        + ["the", "metrics", "later"]
+    )
+    repeated_scores = tuple(
+        {
+            "word": word,
+            "score": 0.95 if idx == 6 else 0.10,
+            "stressed": idx == 6,
+        }
+        for idx, word in enumerate(repeated_words)
+    )
+    raw_repeated = " ".join(repeated_words)
+    assert (
+        apply_emphasis(
+            f"{raw_repeated}.",
+            ("now",),
+            (("now", 0),),
+            raw_text=raw_repeated,
+            word_scores=repeated_scores,
+        )
+        == "check check check check the logs *now* check check check check the metrics later."
+    )

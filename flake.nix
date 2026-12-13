@@ -62,9 +62,33 @@
       );
 
       checks = forAllSystems (
-        { system, ... }:
+        { system, pkgs }:
+        let
+          serverPython = pkgs.python3.withPackages (ps: [
+            ps.anyio
+            ps.cryptography
+            ps.fastapi
+            ps.httpx
+            ps.numpy
+            ps.pyjwt
+            ps.pytest
+            ps.python-multipart
+            ps.uvicorn
+          ]);
+        in
         {
           untyped = self.packages.${system}.untyped;
+          server-tests = pkgs.runCommand "untyped-server-tests" {
+            src = ./server;
+            nativeBuildInputs = [ serverPython ];
+            SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+          } ''
+            cp -r "$src" ./server
+            chmod -R u+w ./server
+            cd ./server
+            pytest -q tests
+            touch "$out"
+          '';
         }
       );
 

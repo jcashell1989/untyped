@@ -130,7 +130,8 @@ On macOS, grant **Microphone**, **Accessibility**, and **Input Monitoring** perm
 # Rust client tests
 (cd client && cargo test)
 
-# Nix flake evaluation & package build
+# Full Nix flake checks (builds Rust client tests + runs Python server/prosody tests)
+nix flake check
 nix flake check --all-systems --no-build
 nix build .#untyped
 

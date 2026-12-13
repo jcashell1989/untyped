@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -91,10 +91,11 @@ fn post_dictate(
     token: &str,
     content_type: &str,
     body: &[u8],
+    timeout: Duration,
 ) -> Result<DictateResponse, ureq::Error> {
     let url = format!("{}/v1/dictate", gateway_url.trim_end_matches('/'));
     let cfg = ureq::config::Config::builder()
-        .timeout_global(Some(DICTATE_HTTP_TIMEOUT))
+        .timeout_global(Some(timeout))
         .max_redirects(0)
         .build();
     let agent = ureq::Agent::new_with_config(cfg);
@@ -106,6 +107,18 @@ fn post_dictate(
     resp.body_mut().read_json::<DictateResponse>()
 }
 
+fn remaining_deadline(deadline: Instant) -> Result<Duration, String> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| {
+            format!(
+                "dictation exceeded overall {}s timeout budget",
+                DICTATE_HTTP_TIMEOUT.as_secs()
+            )
+        })
+}
+
 pub fn dictate_wav(
     cfg: &ClientConfig,
     wav_bytes: &[u8],
@@ -115,6 +128,7 @@ pub fn dictate_wav(
         return Err("recording is empty".to_string());
     }
     let gateway_url = auth::validate_secure_endpoint_url(&cfg.gateway_url, "gateway_url")?;
+    let deadline = Instant::now() + DICTATE_HTTP_TIMEOUT;
 
     let mut rand_bytes = [0u8; 12];
     getrandom::fill(&mut rand_bytes)
@@ -128,12 +142,20 @@ pub fn dictate_wav(
     let body = build_multipart_body(&boundary, wav_bytes, opts);
 
     let token = auth::get_valid_access_token(cfg, false)?;
-    match post_dictate(&gateway_url, &token, &content_type, &body) {
+    let initial_timeout = remaining_deadline(deadline)?;
+    match post_dictate(&gateway_url, &token, &content_type, &body, initial_timeout) {
         Ok(resp) => Ok(resp),
         Err(ureq::Error::StatusCode(401)) => {
             let refreshed = auth::get_valid_access_token(cfg, true)?;
-            post_dictate(&gateway_url, &refreshed, &content_type, &body)
-                .map_err(|err| format!("dictation failed after token refresh: {err}"))
+            let retry_timeout = remaining_deadline(deadline)?;
+            post_dictate(
+                &gateway_url,
+                &refreshed,
+                &content_type,
+                &body,
+                retry_timeout,
+            )
+            .map_err(|err| format!("dictation failed after token refresh: {err}"))
         }
         Err(err) => Err(format!("dictation request failed: {err}")),
     }
@@ -152,24 +174,37 @@ pub fn check_gateway_health(cfg: &ClientConfig) -> GatewayHealth {
             .build(),
     );
     match agent.get(&url).call() {
-        Ok(mut resp) => match resp.body_mut().read_to_string() {
-            Ok(body) => match serde_json::from_str::<serde_json::Value>(&body) {
-                Ok(val) if val.get("status").and_then(|v| v.as_str()) == Some("ready") => {
-                    GatewayHealth::Ready
-                }
-                Ok(val) => {
-                    let status = val
-                        .get("status")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("unknown");
-                    GatewayHealth::NotReady(format!("unexpected readiness status '{status}'"))
-                }
-                Err(_) => {
-                    GatewayHealth::NotReady("invalid non-JSON readiness response".to_string())
-                }
-            },
-            Err(err) => GatewayHealth::NotReady(format!("invalid readiness response: {err}")),
-        },
+        Ok(mut resp) => {
+            let status_code = resp.status().as_u16();
+            if (300..400).contains(&status_code) {
+                return GatewayHealth::NotReady(format!(
+                    "online, readiness redirected (HTTP {status_code}; exempt /readyz from reverse-proxy login)"
+                ));
+            }
+            if status_code != 200 {
+                return GatewayHealth::NotReady(format!(
+                    "online, readiness returned HTTP {status_code}"
+                ));
+            }
+            match resp.body_mut().read_to_string() {
+                Ok(body) => match serde_json::from_str::<serde_json::Value>(&body) {
+                    Ok(val) if val.get("status").and_then(|v| v.as_str()) == Some("ready") => {
+                        GatewayHealth::Ready
+                    }
+                    Ok(val) => {
+                        let status = val
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown");
+                        GatewayHealth::NotReady(format!("unexpected readiness status '{status}'"))
+                    }
+                    Err(_) => {
+                        GatewayHealth::NotReady("invalid non-JSON readiness response".to_string())
+                    }
+                },
+                Err(err) => GatewayHealth::NotReady(format!("invalid readiness response: {err}")),
+            }
+        }
         Err(ureq::Error::StatusCode(503)) => {
             GatewayHealth::NotReady("online, transcription service unavailable".to_string())
         }
@@ -314,6 +349,15 @@ mod tests {
             GatewayHealth::NotReady(msg) if msg.contains("non-JSON")
         ));
 
+        let redirect_302_cfg = ClientConfig {
+            gateway_url: spawn_once("302 Found", "<a href=\"https://auth.example.com\">302</a>"),
+            ..Default::default()
+        };
+        assert!(matches!(
+            check_gateway_health(&redirect_302_cfg),
+            GatewayHealth::NotReady(msg) if msg.contains("HTTP 302") && msg.contains("/readyz")
+        ));
+
         let wrong_status_cfg = ClientConfig {
             gateway_url: spawn_once("200 OK", r#"{"status":"not_ready"}"#),
             ..Default::default()
@@ -349,5 +393,7 @@ mod tests {
     fn dictate_http_timeout_covers_gateway_pipeline_window() {
         // Gateway allows 90s whisper + 15s cleanup + 5s prosody = 110s.
         assert!(DICTATE_HTTP_TIMEOUT >= Duration::from_secs(115));
+        assert!(remaining_deadline(Instant::now() + Duration::from_secs(1)).is_ok());
+        assert!(remaining_deadline(Instant::now()).is_err());
     }
 }

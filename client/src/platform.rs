@@ -213,6 +213,13 @@ fn bind_private_socket(path: &Path) -> Result<(UnixListener, DaemonLock), String
     let lock = acquire_daemon_lock(parent)?;
 
     if fs::symlink_metadata(path).is_ok() {
+        // Guard upgrades where an older pre-lock daemon is still actively listening on the socket.
+        if UnixStream::connect(path).is_ok() {
+            return Err(format!(
+                "another untyped daemon is already listening on {} (legacy daemon without lock file); stop it before starting a new daemon",
+                path.display()
+            ));
+        }
         fs::remove_file(path)
             .map_err(|err| format!("failed removing stale socket {}: {err}", path.display()))?;
     }
@@ -2229,6 +2236,16 @@ mod tests {
 
         drop(recovered_listener);
         drop(recovered_lock);
+
+        // An active legacy daemon without untyped.lock must also prevent stealing its socket.
+        let legacy_sock = dir.join("untyped.sock");
+        let _ = fs::remove_file(&legacy_sock);
+        let _legacy_listener = UnixListener::bind(&legacy_sock).expect("bind legacy socket");
+        let legacy_err = bind_private_socket(&legacy_sock)
+            .expect_err("must not unlink an actively listening legacy socket");
+        assert!(legacy_err.contains("already listening"));
+        drop(_legacy_listener);
+
         let _ = fs::remove_dir_all(&dir);
     }
 

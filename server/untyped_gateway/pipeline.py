@@ -283,7 +283,7 @@ def format_prosody_candidates(
     return ", ".join(f"{word}({score:.2f})" for word, score in ranked)
 
 
-_WORD_SPAN_RE = re.compile(r"\w+(?:['’]\w+)*")
+_WORD_SPAN_RE = re.compile(r"\w+(?:['’-]\w+)*")
 
 
 def _extract_word_spans(text: str) -> list[tuple[int, int, str]]:
