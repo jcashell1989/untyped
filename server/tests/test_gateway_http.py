@@ -177,3 +177,47 @@ def test_dictate_route_sanitizes_metadata_and_executes_pipeline(
     user_prompt = seen["cleanup_json"]["messages"][-1]["content"]
     assert user_prompt.count("\nRisingQuestion:") == 1
     assert user_prompt.count("\nDictation:") == 1
+
+
+def test_readyz_tracks_whisper_availability_without_disclosing_upstream() -> None:
+    state = {"mode": "down"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "http://127.0.0.1:8090/health"
+        if state["mode"] == "down":
+            raise httpx.ConnectError("connection refused to secret-whisper-host:8090")
+        if state["mode"] == "loading":
+            return httpx.Response(503, json={"error": "loading model"})
+        return httpx.Response(200, json={"status": "ok"})
+
+    cfg = Settings(
+        environment="test",
+        allow_insecure_dev_auth=True,
+        whisper_url="http://127.0.0.1:8090/inference",
+        prosody_url="http://127.0.0.1:8092/analyze",
+        cleanup_url="http://127.0.0.1:8093/v1/chat/completions",
+    )
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        mock_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        app.state.pipeline = DictationPipeline(cfg, client=mock_http)
+
+        # Whisper offline -> 503 not_ready without leaking upstream host/error.
+        down = client.get("/readyz")
+        assert down.status_code == 503
+        assert down.json() == {"status": "not_ready", "whisper": "unavailable"}
+        assert "8090" not in down.text
+        assert "secret-whisper-host" not in down.text
+
+        # Whisper loading model -> 503 not_ready.
+        state["mode"] = "loading"
+        loading = client.get("/readyz")
+        assert loading.status_code == 503
+        assert loading.json() == {"status": "not_ready", "whisper": "unavailable"}
+
+        # Whisper recovers -> 200 ready without restarting gateway (even with optional services offline).
+        state["mode"] = "ready"
+        ready = client.get("/readyz")
+        assert ready.status_code == 200
+        assert ready.json() == {"status": "ready", "whisper": "ready"}
+

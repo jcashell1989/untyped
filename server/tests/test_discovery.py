@@ -1,4 +1,4 @@
-"""Authentication tests: token verdicts stay distinct from key-set outages."""
+"""OIDC signing-key discovery tests: non-default jwks_uri, overrides, and recovery."""
 
 from __future__ import annotations
 
@@ -8,9 +8,6 @@ from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any, Self
 
-# Real signatures and real key sets: PyJWT with `cryptography`. conftest.py
-# installs the gateway's requirements when they are missing, so these run in
-# every pytest environment rather than being skipped.
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -19,45 +16,78 @@ from jwt.algorithms import RSAAlgorithm
 from untyped_gateway.auth import TokenVerifier
 from untyped_gateway.config import Settings
 
-ISSUER = "https://auth.test"
 AUDIENCE = "untyped-api"
 
 
-def _key() -> tuple[Any, dict[str, Any]]:
+def _key(kid: str = "disc-key") -> tuple[Any, dict[str, Any]]:
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     jwk = json.loads(RSAAlgorithm.to_jwk(private_key.public_key()))
-    jwk.update({"kid": "test-key", "use": "sig", "alg": "RS256"})
+    jwk.update({"kid": kid, "use": "sig", "alg": "RS256"})
     return private_key, jwk
 
 
-class _JwksServer:
-    """Serves the key set, with a switch to simulate an outage."""
+class _OidcIssuerServer:
+    """Serves OIDC discovery and a configurable JWKS path."""
 
-    def __init__(self, jwk: dict[str, Any]) -> None:
+    def __init__(self, jwk: dict[str, Any], *, jwks_path: str = "/protocol/openid-connect/certs") -> None:
         self.jwk = jwk
-        self.healthy = True
-        self.requests = 0
+        self.jwks_path = jwks_path
+        self.discovery_status = 200
+        self.jwks_status = 200
+        self.advertised_jwks_uri: str | None = None
+        self.discovery_requests = 0
+        self.jwks_requests = 0
         server = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
-                server.requests += 1
-                if not server.healthy:
-                    self.send_response(503)
+                if self.path == "/.well-known/openid-configuration":
+                    server.discovery_requests += 1
+                    if server.discovery_status != 200:
+                        self.send_response(server.discovery_status)
+                        self.end_headers()
+                        return
+                    jwks_uri = (
+                        server.advertised_jwks_uri
+                        if server.advertised_jwks_uri is not None
+                        else f"{server.issuer}{server.jwks_path}"
+                    )
+                    body = json.dumps(
+                        {"issuer": server.issuer, "jwks_uri": jwks_uri}
+                    ).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
+                    self.wfile.write(body)
                     return
-                body = json.dumps({"keys": [server.jwk]}).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
+
+                if self.path == server.jwks_path or self.path == "/jwks.json":
+                    if self.path != server.jwks_path:
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    server.jwks_requests += 1
+                    if server.jwks_status != 200:
+                        self.send_response(server.jwks_status)
+                        self.end_headers()
+                        return
+                    body = json.dumps({"keys": [server.jwk]}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                self.send_response(404)
                 self.end_headers()
-                self.wfile.write(body)
 
             def log_message(self, *args: object) -> None:
                 pass
 
         self._httpd = HTTPServer(("127.0.0.1", 0), Handler)
-        self.url = f"http://127.0.0.1:{self._httpd.server_port}/jwks.json"
+        self.issuer = f"http://127.0.0.1:{self._httpd.server_port}"
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
 
     def __enter__(self) -> Self:
@@ -71,97 +101,103 @@ class _JwksServer:
 
 
 @pytest.fixture
-def jwks() -> Iterator[tuple[Any, _JwksServer]]:
+def issuer_server() -> Iterator[tuple[Any, _OidcIssuerServer]]:
     private_key, jwk = _key()
-    with _JwksServer(jwk) as server:
+    with _OidcIssuerServer(jwk) as server:
         yield private_key, server
 
 
-def _settings(url: str) -> Settings:
-    return Settings(
-        oidc_issuer=ISSUER,
-        oidc_audience=AUDIENCE,
-        oidc_jwks_url=url,
-    )
-
-
-def _token(private_key: Any, **overrides: Any) -> str:
+def _token(private_key: Any, issuer: str, **overrides: Any) -> str:
     claims: dict[str, Any] = {
         "sub": "alice",
-        "iss": ISSUER,
+        "iss": issuer,
         "aud": AUDIENCE,
         "iat": 1_700_000_000,
         "exp": 4_000_000_000,
     }
     claims.update(overrides)
     return jwt.encode(
-        claims, private_key, algorithm="RS256", headers={"kid": "test-key"}
+        claims, private_key, algorithm="RS256", headers={"kid": "disc-key"}
     )
 
 
-def test_valid_token_returns_claims(jwks: tuple[Any, _JwksServer]) -> None:
-    private_key, server = jwks
-    claims = TokenVerifier(_settings(server.url)).verify(_token(private_key))
-    assert claims["sub"] == "alice"
-
-
-@pytest.mark.parametrize(
-    "overrides",
-    [
-        {"aud": "some-other-api"},
-        {"iss": "https://elsewhere.test"},
-        {"exp": 1},
-        {"sub": ""},
-    ],
-)
-def test_wrong_claims_are_401(
-    jwks: tuple[Any, _JwksServer], overrides: dict[str, Any]
+def test_discovers_non_default_jwks_uri_and_verifies_token(
+    issuer_server: tuple[Any, _OidcIssuerServer],
 ) -> None:
-    private_key, server = jwks
-    with pytest.raises(HTTPException) as raised:
-        TokenVerifier(_settings(server.url)).verify(_token(private_key, **overrides))
-    assert raised.value.status_code == 401
+    private_key, server = issuer_server
+    verifier = TokenVerifier(
+        Settings(oidc_issuer=server.issuer, oidc_audience=AUDIENCE)
+    )
 
+    claims = verifier.verify(_token(private_key, server.issuer))
+    assert claims["sub"] == "alice"
+    assert server.discovery_requests == 1
+    assert server.jwks_requests == 1
 
-def test_foreign_signature_is_401(jwks: tuple[Any, _JwksServer]) -> None:
-    _private_key, server = jwks
+    # Invalid signature against the discovered JWKS is still 401.
     other_key, _ = _key()
     with pytest.raises(HTTPException) as raised:
-        TokenVerifier(_settings(server.url)).verify(_token(other_key))
+        verifier.verify(_token(other_key, server.issuer))
     assert raised.value.status_code == 401
 
 
-def test_cold_start_during_outage_is_503_and_recovers_on_next_request(
-    jwks: tuple[Any, _JwksServer],
+def test_explicit_oidc_jwks_url_skips_discovery(
+    issuer_server: tuple[Any, _OidcIssuerServer],
 ) -> None:
-    """A restarted service during a JWKS blip must self-heal, not latch 401."""
-    private_key, server = jwks
-    server.healthy = False
-    verifier = TokenVerifier(_settings(server.url))
+    private_key, server = issuer_server
+    server.discovery_status = 500
+    verifier = TokenVerifier(
+        Settings(
+            oidc_issuer=server.issuer,
+            oidc_audience=AUDIENCE,
+            oidc_jwks_url=f"{server.issuer}{server.jwks_path}",
+        )
+    )
+
+    claims = verifier.verify(_token(private_key, server.issuer))
+    assert claims["sub"] == "alice"
+    assert server.discovery_requests == 0
+    assert server.jwks_requests == 1
+
+
+def test_discovery_outage_returns_503_and_self_heals(
+    issuer_server: tuple[Any, _OidcIssuerServer],
+) -> None:
+    private_key, server = issuer_server
+    server.discovery_status = 503
+    verifier = TokenVerifier(
+        Settings(oidc_issuer=server.issuer, oidc_audience=AUDIENCE)
+    )
+
     with pytest.raises(HTTPException) as raised:
-        verifier.verify(_token(private_key))
+        verifier.verify(_token(private_key, server.issuer))
     assert raised.value.status_code == 503
 
-    server.healthy = True
-    assert verifier.verify(_token(private_key))["sub"] == "alice"
+    server.discovery_status = 200
+    assert verifier.verify(_token(private_key, server.issuer))["sub"] == "alice"
 
 
-def test_key_id_absent_from_key_set_is_401(jwks: tuple[Any, _JwksServer]) -> None:
-    """A key the issuer does not publish is a token verdict, not an outage."""
-    private_key, server = jwks
-    token = jwt.encode(
-        {
-            "sub": "alice",
-            "iss": ISSUER,
-            "aud": AUDIENCE,
-            "iat": 1_700_000_000,
-            "exp": 4_000_000_000,
-        },
-        private_key,
-        algorithm="RS256",
-        headers={"kid": "unpublished-key"},
+def test_discovery_404_falls_back_to_conventional_jwks_path() -> None:
+    private_key, jwk = _key()
+    with _OidcIssuerServer(jwk, jwks_path="/jwks.json") as server:
+        server.discovery_status = 404
+        verifier = TokenVerifier(
+            Settings(oidc_issuer=server.issuer, oidc_audience=AUDIENCE)
+        )
+        assert verifier.verify(_token(private_key, server.issuer))["sub"] == "alice"
+        assert server.discovery_requests == 1
+        assert server.jwks_requests == 1
+
+
+def test_discovery_rejects_non_https_remote_jwks_uri(
+    issuer_server: tuple[Any, _OidcIssuerServer],
+) -> None:
+    private_key, server = issuer_server
+    server.advertised_jwks_uri = "http://remote.example.com/certs"
+    verifier = TokenVerifier(
+        Settings(oidc_issuer=server.issuer, oidc_audience=AUDIENCE)
     )
-    verifier = TokenVerifier(_settings(server.url))
+
     with pytest.raises(HTTPException) as raised:
-        verifier.verify(token)
-    assert raised.value.status_code == 401
+        verifier.verify(_token(private_key, server.issuer))
+    assert raised.value.status_code == 503

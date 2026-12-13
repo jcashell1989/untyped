@@ -837,3 +837,93 @@ async def test_process_skips_backends_and_capture_on_silent_wav(
     assert captured is False
     assert list(tmp_path.iterdir()) == []
     await client.aclose()
+
+
+@pytest.mark.anyio
+async def test_emphasis_follows_surviving_word_after_false_start_cleanup() -> None:
+    """Stress on the second 'send' must survive when cleanup removes the false start."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url == WHISPER_URL:
+            return httpx.Response(200, json={"text": "Send it, no, send it today"})
+        if request.url == PROSODY_URL:
+            return httpx.Response(
+                200,
+                json={
+                    "stressed_words": ["send"],
+                    "word_scores": [
+                        {"word": "Send", "score": 0.12, "stressed": False},
+                        {"word": "it,", "score": 0.08, "stressed": False},
+                        {"word": "no,", "score": 0.15, "stressed": False},
+                        {"word": "send", "score": 0.94, "stressed": True},
+                        {"word": "it", "score": 0.10, "stressed": False},
+                        {"word": "today", "score": 0.18, "stressed": False},
+                    ],
+                    "question_prob": 0.05,
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "Send it today."}}]},
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    pipeline = DictationPipeline(
+        settings(
+            cleanup_url=CLEANUP_URL,
+            cleanup_backend="openai",
+            prosody_url=PROSODY_URL,
+        ),
+        client=client,
+    )
+    result = await pipeline.process(
+        _make_wav((500).to_bytes(2, "little", signed=True) * 100),
+        "clip.wav",
+        "audio/wav",
+        app_name="Slack",
+    )
+
+    assert result.text == "*Send* it today."
+    await client.aclose()
+
+
+def test_apply_emphasis_does_not_transfer_deleted_or_ambiguous_stress() -> None:
+    # Deleted first 'send' was stressed; surviving second 'send' was not stressed -> no emphasis.
+    deleted_first_scores = (
+        {"word": "Send", "score": 0.93, "stressed": True},
+        {"word": "it,", "score": 0.10, "stressed": False},
+        {"word": "no,", "score": 0.10, "stressed": False},
+        {"word": "send", "score": 0.11, "stressed": False},
+        {"word": "it", "score": 0.10, "stressed": False},
+        {"word": "today", "score": 0.12, "stressed": False},
+    )
+    assert (
+        apply_emphasis(
+            "Send it today.",
+            ("Send",),
+            (("Send", 0),),
+            raw_text="Send it, no, send it today",
+            word_scores=deleted_first_scores,
+        )
+        == "Send it today."
+    )
+
+    # Ambiguous repeated phrase with no distinguishing suffix -> do not guess.
+    ambiguous_scores = (
+        {"word": "Send", "score": 0.10, "stressed": False},
+        {"word": "it,", "score": 0.10, "stressed": False},
+        {"word": "no,", "score": 0.10, "stressed": False},
+        {"word": "send", "score": 0.91, "stressed": True},
+        {"word": "it", "score": 0.10, "stressed": False},
+    )
+    assert (
+        apply_emphasis(
+            "Send it.",
+            ("send",),
+            (("send", 1),),
+            raw_text="Send it, no, send it",
+            word_scores=ambiguous_scores,
+        )
+        == "Send it."
+    )
+

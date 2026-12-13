@@ -232,9 +232,7 @@ def create_app(
         if engine is not None:
             app.state.engine = engine
         else:
-            model_dir = Path(
-                os.getenv("PROSODY_MODEL_DIR", "/mnt/voice-2070/prosody-models")
-            )
+            model_dir = Path(os.getenv("PROSODY_MODEL_DIR", "./models"))
             device = os.getenv("PROSODY_DEVICE", "cuda")
             app.state.engine = ProsodyEngine(model_dir=model_dir, device=device)
         yield

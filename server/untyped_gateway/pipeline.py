@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import array
+import difflib
 import io
 import json
 import math
@@ -17,6 +18,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -281,10 +283,70 @@ def format_prosody_candidates(
     return ", ".join(f"{word}({score:.2f})" for word, score in ranked)
 
 
+_WORD_SPAN_RE = re.compile(r"\w+(?:['’]\w+)*")
+
+
+def _extract_word_spans(text: str) -> list[tuple[int, int, str]]:
+    spans: list[tuple[int, int, str]] = []
+    for match in _WORD_SPAN_RE.finditer(text):
+        norm = _normalize_emphasis_word(match.group(0)).lower()
+        if norm:
+            spans.append((match.start(), match.end(), norm))
+    return spans
+
+
+def _contains_subsequence(haystack: list[str], needle: list[str]) -> bool:
+    if not needle or len(needle) > len(haystack):
+        return False
+    n = len(needle)
+    return any(haystack[idx : idx + n] == needle for idx in range(len(haystack) - n + 1))
+
+
+def _align_stressed_spans(
+    text: str,
+    raw_tokens: list[str],
+    stressed_raw_indices: set[int],
+) -> list[tuple[int, int]]:
+    if not raw_tokens or not stressed_raw_indices:
+        return []
+    cleaned_spans = _extract_word_spans(text)
+    if not cleaned_spans:
+        return []
+    cleaned_tokens = [norm for _, _, norm in cleaned_spans]
+
+    matcher = difflib.SequenceMatcher(None, raw_tokens, cleaned_tokens, autojunk=False)
+    opcodes = matcher.get_opcodes()
+    unmatched_raw_slices = [
+        raw_tokens[i1:i2]
+        for tag, i1, i2, _, _ in opcodes
+        if tag in {"delete", "replace"} and i2 > i1
+    ]
+
+    replacements: list[tuple[int, int]] = []
+    for tag, i1, i2, j1, j2 in opcodes:
+        if tag != "equal":
+            continue
+        matched_slice = cleaned_tokens[j1:j2]
+        # Skip ambiguous equal spans that also appear identically in deleted/replaced raw text.
+        if any(
+            _contains_subsequence(unmatched, matched_slice)
+            for unmatched in unmatched_raw_slices
+        ):
+            continue
+        for offset in range(i2 - i1):
+            if (i1 + offset) in stressed_raw_indices:
+                start, end, _ = cleaned_spans[j1 + offset]
+                replacements.append((start, end))
+    return replacements
+
+
 def apply_emphasis(
     text: str,
     stressed_words: tuple[str, ...],
     stressed_occurrences: tuple[tuple[str, int], ...] = (),
+    *,
+    raw_text: str | None = None,
+    word_scores: tuple[dict[str, Any], ...] = (),
 ) -> str:
     """Wrap matched whole words in single asterisks for plain prose without Markdown."""
     if not text or (not stressed_words and not stressed_occurrences):
@@ -292,35 +354,73 @@ def apply_emphasis(
     if _EXISTING_MARKDOWN_RE.search(text) is not None:
         return text
 
-    targets_by_word: dict[str, set[int]] = {}
-    if stressed_occurrences:
-        for raw_word, occ_idx in stressed_occurrences:
-            word = _normalize_emphasis_word(raw_word)
-            if word and occ_idx >= 0:
-                targets_by_word.setdefault(word.lower(), set()).add(occ_idx)
-    else:
-        seen_counts: dict[str, int] = {}
-        for raw_word in stressed_words:
-            word = _normalize_emphasis_word(raw_word)
-            key = word.lower()
+    replacements: list[tuple[int, int]] = []
+    used_alignment = False
+
+    if word_scores:
+        raw_tokens: list[str] = []
+        stressed_raw_indices: set[int] = set()
+        for entry in word_scores:
+            raw_word = entry.get("word")
+            if not isinstance(raw_word, str):
+                continue
+            word = _normalize_emphasis_word(raw_word).lower()
             if not word:
                 continue
-            occ_idx = seen_counts.get(key, 0)
-            seen_counts[key] = occ_idx + 1
-            targets_by_word.setdefault(key, set()).add(occ_idx)
+            raw_idx = len(raw_tokens)
+            raw_tokens.append(word)
+            if entry.get("stressed") is True:
+                stressed_raw_indices.add(raw_idx)
+        if raw_tokens:
+            used_alignment = True
+            replacements = _align_stressed_spans(text, raw_tokens, stressed_raw_indices)
+    elif raw_text and stressed_occurrences:
+        raw_tokens = [norm for _, _, norm in _extract_word_spans(raw_text)]
+        targets_by_word: dict[str, set[int]] = {}
+        for raw_word, occ_idx in stressed_occurrences:
+            word = _normalize_emphasis_word(raw_word).lower()
+            if word and occ_idx >= 0:
+                targets_by_word.setdefault(word, set()).add(occ_idx)
+        occ_counts: dict[str, int] = {}
+        stressed_raw_indices = set()
+        for raw_idx, token in enumerate(raw_tokens):
+            occ = occ_counts.get(token, 0)
+            occ_counts[token] = occ + 1
+            if occ in targets_by_word.get(token, ()):
+                stressed_raw_indices.add(raw_idx)
+        if raw_tokens:
+            used_alignment = True
+            replacements = _align_stressed_spans(text, raw_tokens, stressed_raw_indices)
 
-    if not targets_by_word:
-        return text
+    if not used_alignment:
+        targets_by_word = {}
+        if stressed_occurrences:
+            for raw_word, occ_idx in stressed_occurrences:
+                word = _normalize_emphasis_word(raw_word)
+                if word and occ_idx >= 0:
+                    targets_by_word.setdefault(word.lower(), set()).add(occ_idx)
+        else:
+            seen_counts: dict[str, int] = {}
+            for raw_word in stressed_words:
+                word = _normalize_emphasis_word(raw_word)
+                key = word.lower()
+                if not word:
+                    continue
+                occ_idx = seen_counts.get(key, 0)
+                seen_counts[key] = occ_idx + 1
+                targets_by_word.setdefault(key, set()).add(occ_idx)
 
-    # Collect non-overlapping replacement spans on the original text before editing.
-    replacements: list[tuple[int, int]] = []
-    for word_key, wanted_indices in targets_by_word.items():
-        pattern = re.compile(
-            rf"(?<!\w){re.escape(word_key)}(?!\w)", flags=re.IGNORECASE
-        )
-        for occ_idx, match in enumerate(pattern.finditer(text)):
-            if occ_idx in wanted_indices:
-                replacements.append((match.start(), match.end()))
+        if not targets_by_word:
+            return text
+
+        # Collect non-overlapping replacement spans on the original text before editing.
+        for word_key, wanted_indices in targets_by_word.items():
+            pattern = re.compile(
+                rf"(?<!\w){re.escape(word_key)}(?!\w)", flags=re.IGNORECASE
+            )
+            for occ_idx, match in enumerate(pattern.finditer(text)):
+                if occ_idx in wanted_indices:
+                    replacements.append((match.start(), match.end()))
 
     if not replacements:
         return text
@@ -329,6 +429,13 @@ def apply_emphasis(
     for start, end in sorted(set(replacements), reverse=True):
         result = f"{result[:start]}*{result[start:end]}*{result[end:]}"
     return result
+
+
+def _whisper_health_url(whisper_url: str) -> str | None:
+    parsed = urlsplit(whisper_url.strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return None
+    return urlunsplit((parsed.scheme, parsed.netloc, "/health", "", ""))
 
 
 class DictationPipeline:
@@ -344,6 +451,34 @@ class DictationPipeline:
     async def close(self) -> None:
         if self._owns_client:
             await self.client.aclose()
+
+    async def check_whisper_ready(self, timeout_seconds: float = 2.0) -> bool:
+        """Probe whisper.cpp readiness without leaking upstream details to callers."""
+        health_url = _whisper_health_url(self.settings.whisper_url)
+        if health_url is None:
+            return False
+        try:
+            response = await self.client.get(
+                health_url,
+                timeout=timeout_seconds,
+                follow_redirects=False,
+            )
+        except httpx.HTTPError:
+            return False
+        if response.status_code == 200:
+            return True
+        if response.status_code in {404, 405}:
+            # Fallback for non-whisper.cpp inference endpoints without /health.
+            try:
+                fallback = await self.client.options(
+                    self.settings.whisper_url,
+                    timeout=timeout_seconds,
+                    follow_redirects=False,
+                )
+            except httpx.HTTPError:
+                return False
+            return fallback.status_code < 500
+        return False
 
     def correct(self, text: str) -> str:
         result = " ".join(text.split())
@@ -701,6 +836,8 @@ class DictationPipeline:
                 cleaned,
                 prosody.stressed_words,
                 prosody.stressed_occurrences,
+                raw_text=raw,
+                word_scores=prosody.word_scores,
             )
 
         return DictationResult(

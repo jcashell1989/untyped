@@ -64,7 +64,7 @@ class Settings:
     oidc_audience: str | None = None
     oidc_jwks_url: str | None = None
     allow_insecure_dev_auth: bool = False
-    whisper_url: str = "http://127.0.0.1:8080/inference"
+    whisper_url: str = "http://127.0.0.1:8090/inference"
     cleanup_url: str | None = None
     cleanup_style: str = "general"
     cleanup_backend: str = "diffusion"
@@ -122,7 +122,7 @@ class Settings:
             oidc_audience=os.getenv("OIDC_AUDIENCE"),
             oidc_jwks_url=os.getenv("OIDC_JWKS_URL"),
             allow_insecure_dev_auth=_bool_env("ALLOW_INSECURE_DEV_AUTH"),
-            whisper_url=os.getenv("WHISPER_URL", "http://127.0.0.1:8080/inference"),
+            whisper_url=os.getenv("WHISPER_URL", "http://127.0.0.1:8090/inference"),
             cleanup_url=os.getenv("CLEANUP_URL") or None,
             cleanup_style=os.getenv("CLEANUP_STYLE", "general"),
             cleanup_backend=os.getenv("CLEANUP_BACKEND", "diffusion"),

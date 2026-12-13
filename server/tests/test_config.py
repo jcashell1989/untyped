@@ -45,7 +45,9 @@ def test_single_quoted_json_array_is_dequoted(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_default_is_used_when_unset() -> None:
-    assert Settings.from_env().deterministic_corrections == (("i", "I"),)
+    defaults = Settings.from_env()
+    assert defaults.deterministic_corrections == (("i", "I"),)
+    assert defaults.whisper_url == "http://127.0.0.1:8090/inference"
 
 
 def test_malformed_json_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:

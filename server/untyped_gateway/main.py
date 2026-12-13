@@ -113,12 +113,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"status": "ok"}
 
     @app.get("/readyz")
-    async def ready() -> JSONResponse:
-        # Avoid network calls here: probes should not disclose upstream error details.
-        ready_state = bool(config.whisper_url)
+    async def ready(request: Request) -> JSONResponse:
+        # Actively verify Whisper availability without disclosing upstream URLs or errors.
+        pipeline: DictationPipeline | None = getattr(
+            request.app.state, "pipeline", None
+        )
+        whisper_ready = (
+            await pipeline.check_whisper_ready() if pipeline is not None else False
+        )
         return JSONResponse(
-            status_code=200 if ready_state else 503,
-            content={"status": "ready" if ready_state else "not_ready"},
+            status_code=200 if whisper_ready else 503,
+            content={
+                "status": "ready" if whisper_ready else "not_ready",
+                "whisper": "ready" if whisper_ready else "unavailable",
+            },
         )
 
     @app.post("/v1/dictate")

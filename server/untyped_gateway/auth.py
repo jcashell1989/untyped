@@ -14,8 +14,10 @@ misleading 401, and nothing about a transient JWKS outage is cached.
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
+import httpx
 import jwt
 from fastapi import HTTPException, Request
 from jwt import PyJWKClient
@@ -26,6 +28,8 @@ from .config import Settings, validate_auth_url
 CLOCK_LEEWAY_SECONDS = 30
 ALLOWED_JWT_ALGORITHMS = ("RS256", "ES256")
 MAX_BEARER_TOKEN_LENGTH = 16 * 1024
+DISCOVERY_CACHE_SECONDS = 300.0
+DISCOVERY_TIMEOUT_SECONDS = 10.0
 
 
 class TokenVerifier:
@@ -33,17 +37,94 @@ class TokenVerifier:
         self.settings = settings
         self._jwks_client: PyJWKClient | None = None
         self._last_jwks_url: str | None = None
+        self._discovered_jwks_url: str | None = None
+        self._discovered_at: float = 0.0
 
-    def _client(self) -> PyJWKClient:
-        url = self.settings.jwks_url
+    def _discover_jwks_url(self) -> str:
+        issuer = self.settings.oidc_issuer
+        assert issuer is not None
+        now = time.monotonic()
+        if (
+            self._discovered_jwks_url is not None
+            and (now - self._discovered_at) < DISCOVERY_CACHE_SECONDS
+        ):
+            return self._discovered_jwks_url
+
+        discovery_url = f"{issuer.rstrip('/')}/.well-known/openid-configuration"
+        try:
+            response = httpx.get(
+                discovery_url,
+                timeout=DISCOVERY_TIMEOUT_SECONDS,
+                follow_redirects=False,
+            )
+        except httpx.HTTPError as exc:
+            self._drop_cached_keys()
+            raise HTTPException(
+                status_code=503, detail="Authentication service unavailable"
+            ) from exc
+
+        if response.status_code == 404:
+            # Issuers that omit discovery may still expose the conventional /jwks.json path.
+            fallback = f"{issuer.rstrip('/')}/jwks.json"
+            self._discovered_jwks_url = fallback
+            self._discovered_at = now
+            return fallback
+
+        if response.status_code >= 500:
+            self._drop_cached_keys()
+            raise HTTPException(
+                status_code=503, detail="Authentication service unavailable"
+            )
+
+        if response.status_code != 200:
+            self._drop_cached_keys()
+            raise HTTPException(
+                status_code=503, detail="OIDC authentication is misconfigured"
+            )
+
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            self._drop_cached_keys()
+            raise HTTPException(
+                status_code=503, detail="OIDC authentication is misconfigured"
+            ) from exc
+
+        jwks_uri = payload.get("jwks_uri") if isinstance(payload, dict) else None
+        if not isinstance(jwks_uri, str) or not jwks_uri.strip():
+            self._drop_cached_keys()
+            raise HTTPException(
+                status_code=503, detail="OIDC authentication is misconfigured"
+            )
+
+        try:
+            validated = validate_auth_url(jwks_uri, field_name="OIDC_JWKS_URL")
+        except ValueError as exc:
+            self._drop_cached_keys()
+            raise HTTPException(
+                status_code=503, detail="OIDC authentication is misconfigured"
+            ) from exc
+
+        self._discovered_jwks_url = validated
+        self._discovered_at = now
+        return validated
+
+    def _resolve_jwks_url(self) -> str:
         try:
             if self.settings.oidc_issuer:
                 validate_auth_url(self.settings.oidc_issuer, field_name="OIDC_ISSUER")
-            validate_auth_url(url, field_name="OIDC_JWKS_URL")
+            if self.settings.oidc_jwks_url:
+                return validate_auth_url(
+                    self.settings.oidc_jwks_url, field_name="OIDC_JWKS_URL"
+                )
         except ValueError as exc:
             raise HTTPException(
                 status_code=503, detail="OIDC authentication is misconfigured"
             ) from exc
+        return self._discover_jwks_url()
+
+    def _client(self) -> PyJWKClient:
+        url = self._resolve_jwks_url()
         if self._jwks_client is None or self._last_jwks_url != url:
             self._jwks_client = PyJWKClient(
                 url,
@@ -58,6 +139,8 @@ class TokenVerifier:
     def _drop_cached_keys(self) -> None:
         self._jwks_client = None
         self._last_jwks_url = None
+        self._discovered_jwks_url = None
+        self._discovered_at = 0.0
 
     def _decode_token(self, token: str) -> dict[str, Any]:
         if len(token) > MAX_BEARER_TOKEN_LENGTH:
