@@ -482,14 +482,14 @@ pub fn play_cue(enabled: bool, cue: SoundCue) {
 
     #[cfg(target_os = "macos")]
     {
-        let sound = match cue {
-            SoundCue::Start => "/System/Library/Sounds/Tink.aiff",
-            SoundCue::Stop => "/System/Library/Sounds/Pop.aiff",
-            SoundCue::Cancel => "/System/Library/Sounds/Bottle.aiff",
-            SoundCue::CopiedFallback => "/System/Library/Sounds/Glass.aiff",
+        let (sound, volume) = match cue {
+            SoundCue::Start => ("/System/Library/Sounds/Tink.aiff", "0.45"),
+            SoundCue::Stop => ("/System/Library/Sounds/Pop.aiff", "0.45"),
+            SoundCue::Cancel => ("/System/Library/Sounds/Morse.aiff", "0.25"),
+            SoundCue::CopiedFallback => ("/System/Library/Sounds/Purr.aiff", "0.30"),
         };
         let _ = Command::new("afplay")
-            .arg(sound)
+            .args(["-v", volume, sound])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn();
@@ -497,24 +497,36 @@ pub fn play_cue(enabled: bool, cue: SoundCue) {
 
     #[cfg(target_os = "linux")]
     {
-        let rel_candidates: &[&str] = match cue {
-            SoundCue::Start => &[
-                "sounds/freedesktop/stereo/message-new-instant.oga",
-                "sounds/freedesktop/stereo/audio-volume-change.oga",
-            ],
-            SoundCue::Stop => &[
-                "sounds/freedesktop/stereo/complete.oga",
-                "sounds/freedesktop/stereo/bell.oga",
-            ],
-            SoundCue::Cancel => &[
-                "sounds/freedesktop/stereo/device-removed.oga",
-                "sounds/freedesktop/stereo/audio-volume-change.oga",
-            ],
-            SoundCue::CopiedFallback => &[
-                "sounds/freedesktop/stereo/dialog-information.oga",
-                "sounds/freedesktop/stereo/dialog-warning.oga",
-                "sounds/freedesktop/stereo/bell.oga",
-            ],
+        let (rel_candidates, volume): (&[&str], &str) = match cue {
+            SoundCue::Start => (
+                &[
+                    "sounds/freedesktop/stereo/message-new-instant.oga",
+                    "sounds/freedesktop/stereo/audio-volume-change.oga",
+                ],
+                "0.5",
+            ),
+            SoundCue::Stop => (
+                &[
+                    "sounds/freedesktop/stereo/complete.oga",
+                    "sounds/freedesktop/stereo/bell.oga",
+                ],
+                "0.5",
+            ),
+            SoundCue::Cancel => (
+                &[
+                    "sounds/freedesktop/stereo/device-removed.oga",
+                    "sounds/freedesktop/stereo/audio-volume-change.oga",
+                ],
+                "0.3",
+            ),
+            SoundCue::CopiedFallback => (
+                &[
+                    "sounds/freedesktop/stereo/dialog-information.oga",
+                    "sounds/freedesktop/stereo/dialog-warning.oga",
+                    "sounds/freedesktop/stereo/bell.oga",
+                ],
+                "0.35",
+            ),
         };
         let mut search_roots: Vec<PathBuf> = std::env::var_os("XDG_DATA_DIRS")
             .map(|val| std::env::split_paths(&val).collect())
@@ -530,6 +542,8 @@ pub fn play_cue(enabled: bool, cue: SoundCue) {
         });
         if let Some(path) = sound_path {
             if Command::new("pw-play")
+                .arg("--volume")
+                .arg(volume)
                 .arg(&path)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -1174,7 +1188,9 @@ impl DictationController {
         }
 
         let cfg = active.cfg;
-        play_cue(cfg.sound_cues, SoundCue::Stop);
+        if verify_paste_destination_current(&started_window).is_ok() {
+            play_cue(cfg.sound_cues, SoundCue::Stop);
+        }
 
         let started_req = Instant::now();
         let opts = DictateOptions {
