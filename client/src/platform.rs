@@ -467,17 +467,26 @@ fn verify_paste_destination(started: &ActiveWindow, current: &ActiveWindow) -> R
     verify_paste_destination_id(started, current.window_id.as_deref())
 }
 
-pub fn play_cue(enabled: bool, start: bool) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SoundCue {
+    Start,
+    Stop,
+    Cancel,
+    CopiedFallback,
+}
+
+pub fn play_cue(enabled: bool, cue: SoundCue) {
     if !enabled {
         return;
     }
 
     #[cfg(target_os = "macos")]
     {
-        let sound = if start {
-            "/System/Library/Sounds/Tink.aiff"
-        } else {
-            "/System/Library/Sounds/Pop.aiff"
+        let sound = match cue {
+            SoundCue::Start => "/System/Library/Sounds/Tink.aiff",
+            SoundCue::Stop => "/System/Library/Sounds/Pop.aiff",
+            SoundCue::Cancel => "/System/Library/Sounds/Bottle.aiff",
+            SoundCue::CopiedFallback => "/System/Library/Sounds/Glass.aiff",
         };
         let _ = Command::new("afplay")
             .arg(sound)
@@ -488,16 +497,24 @@ pub fn play_cue(enabled: bool, start: bool) {
 
     #[cfg(target_os = "linux")]
     {
-        let rel_candidates: &[&str] = if start {
-            &[
+        let rel_candidates: &[&str] = match cue {
+            SoundCue::Start => &[
                 "sounds/freedesktop/stereo/message-new-instant.oga",
                 "sounds/freedesktop/stereo/audio-volume-change.oga",
-            ]
-        } else {
-            &[
+            ],
+            SoundCue::Stop => &[
                 "sounds/freedesktop/stereo/complete.oga",
                 "sounds/freedesktop/stereo/bell.oga",
-            ]
+            ],
+            SoundCue::Cancel => &[
+                "sounds/freedesktop/stereo/device-removed.oga",
+                "sounds/freedesktop/stereo/audio-volume-change.oga",
+            ],
+            SoundCue::CopiedFallback => &[
+                "sounds/freedesktop/stereo/dialog-information.oga",
+                "sounds/freedesktop/stereo/dialog-warning.oga",
+                "sounds/freedesktop/stereo/bell.oga",
+            ],
         };
         let mut search_roots: Vec<PathBuf> = std::env::var_os("XDG_DATA_DIRS")
             .map(|val| std::env::split_paths(&val).collect())
@@ -1112,15 +1129,16 @@ impl DictationController {
             window_handle,
             cfg,
         });
-        play_cue(sound_cues, true);
+        play_cue(sound_cues, SoundCue::Start);
         Ok(())
     }
 
     pub fn cancel_recording(&self) {
-        if let Ok(mut guard) = self.capture.lock() {
-            if let Some(active) = guard.take() {
-                let _ = active.recorder.stop();
-            }
+        let cancelled = self.capture.lock().ok().and_then(|mut guard| guard.take());
+        if let Some(active) = cancelled {
+            let sound_cues = active.cfg.sound_cues;
+            let _ = active.recorder.stop();
+            play_cue(sound_cues, SoundCue::Cancel);
         }
     }
 
@@ -1156,7 +1174,7 @@ impl DictationController {
         }
 
         let cfg = active.cfg;
-        play_cue(cfg.sound_cues, false);
+        play_cue(cfg.sound_cues, SoundCue::Stop);
 
         let started_req = Instant::now();
         let opts = DictateOptions {
@@ -1172,10 +1190,14 @@ impl DictationController {
         }
 
         if let Err(reason) = verify_paste_destination_current(&started_window) {
+            play_cue(cfg.sound_cues, SoundCue::CopiedFallback);
             return Err(format_recovery_error(&reason, copy_to_clipboard(&text)));
         }
 
-        inject_text(&text, Some(&started_window), cfg.restore_clipboard)?;
+        if let Err(err) = inject_text(&text, Some(&started_window), cfg.restore_clipboard) {
+            play_cue(cfg.sound_cues, SoundCue::CopiedFallback);
+            return Err(err);
+        }
         let stressed_count = resp
             .prosody
             .as_ref()
