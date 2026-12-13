@@ -3,10 +3,8 @@
 </p>
 
 <p align="center">
-  Self-hosted push-to-talk dictation for macOS and Linux Wayland — write without typing.
+  Self-hosted, prosody-aware push-to-talk dictation for macOS and Linux Wayland — write without typing.
 </p>
-
-> **Preview status:** Core push-to-talk dictation, OIDC authentication, `whisper.cpp` transcription, and optional OpenAI-compatible cleanup are ready for self-hosted testing. The optional acoustic prosody sidecar is **experimental** (model weights are not bundled yet — see [`server/README.md`](server/README.md#optional-sidecars-cleanup-llm--experimental-prosody)).
 
 ## Why
 
@@ -32,7 +30,7 @@ Hold push-to-talk (macOS CGEventTap · Linux Wayland / Hyprland / KDE)
 - **Tiny native Rust client** — zero Electron or WebView runtime, pure-Rust HTTP (`ureq` + `rustls`), OS keyring storage (macOS Keychain / Secret Service, including KWallet via its Secret Service API), and pure-Rust 16 kHz mono WAV resampling and encoding. On Linux Wayland, the Nix package wraps the required PipeWire/clipboard/typing utilities automatically.
 - **Safe push-to-talk & paste** — hold `Right Option` on macOS (configurable to `left_option`, `right_command`, or `fn`; cancels cleanly if another key is pressed so normal Option shortcuts still work), or bind `start`/`stop`/`toggle` in Hyprland or KDE. Verifies the focused window has not changed before pasting via `Cmd+V` (macOS) or `Ctrl+V` / `Ctrl+Shift+V` (Linux); if focus changes or paste fails, your transcript stays on the clipboard for manual recovery instead of pasting into the wrong window.
 - **App-aware cleanup & styles** — detects your focused window (`chat`, `email`, `notes`, `code`, or `general`; plus a manual `raw` override that bypasses cleanup). When an optional local cleanup LLM is enabled, it strips fillers and false starts, resolves mid-sentence self-corrections, formats spoken paths and identifiers as inline code in terminals/editors, and preserves custom vocabulary (`preserve_terms`).
-- **Experimental prosody sidecar** — optional `MMS_FA` + `WavLM-Base+` acoustic sidecar detects genuinely stressed words (`*word*`) and declarative rising-intonation questions (`?`) directly from your audio (bring-your-own checkpoints; basic dictation works without it).
+- **Prosody-aware dictation** — optional `MMS_FA` + `WavLM-Base+` acoustic sidecar with published lightweight head weights ([`Jcashell/untyped-prosody`](https://huggingface.co/Jcashell/untyped-prosody), ~1.1 MB, CC BY-NC 4.0) detects genuinely stressed words (`*word*`) and declarative rising-intonation questions (`?`) directly from your audio (basic dictation works without it).
 - **Self-hosted & OIDC-authenticated** — works with OIDC providers supporting public PKCE (`S256`) clients that issue RS256/ES256 JWT access tokens with `aud`/`iss` claims (e.g. Authelia, Authentik, Keycloak, Pocket ID). Discovers signing keys automatically via `/.well-known/openid-configuration` (or an explicit `OIDC_JWKS_URL`), degrades gracefully when optional sidecars are offline, and self-heals cached JWKS on transient outages.
 - **First-class Nix modules** — includes `packages.default`, `overlays.default`, `homeModules.default` (systemd user daemon, declarative `settings`, and Hyprland bindings when `wayland.windowManager.hyprland.enable` is on), and `darwinModules.default` (root-owned, ad-hoc signed `/Applications/Untyped.app` + LaunchAgent that preserves macOS TCC grants across rebuilds).
 

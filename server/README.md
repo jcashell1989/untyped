@@ -1,6 +1,6 @@
 # Untyped Server (Dictation Gateway & Optional Sidecars)
 
-Self-hosted dictation gateway built with FastAPI. It authenticates requests via OIDC JWTs, transcribes 16 kHz mono WAV audio through a local `whisper.cpp` server, and optionally runs an OpenAI-compatible local cleanup LLM (such as `llama.cpp` serving `Qwen3-4B`) and an experimental acoustic prosody sidecar (`prosody_sidecar/`).
+Self-hosted dictation gateway built with FastAPI. It authenticates requests via OIDC JWTs, transcribes 16 kHz mono WAV audio through a local `whisper.cpp` server, and optionally runs an OpenAI-compatible local cleanup LLM (such as `llama.cpp` serving `Qwen3-4B`) and an acoustic prosody sidecar (`prosody_sidecar/`).
 
 ## Architecture
 
@@ -9,7 +9,7 @@ Self-hosted dictation gateway built with FastAPI. It authenticates requests via 
 | `whisper-server` (`whisper.cpp`) | `8090` | Speech-to-text (e.g. `ggml-large-v3-turbo.bin` on GPU, or `ggml-tiny.en.bin` on CPU) |
 | `untyped_gateway` | `8001` (behind nginx `:8000`) | OIDC JWT verification, deterministic corrections, optional cleanup + prosody orchestration |
 | Cleanup LLM (optional) | `8093` | OpenAI-compatible `/v1/chat/completions` server (e.g. `llama-server`) for filler removal, self-corrections, and style formatting |
-| `prosody_sidecar` (optional, experimental) | `8092` | `MMS_FA` + `WavLM-Base+` acoustic emphasis & rising-`?` intonation detection |
+| `prosody_sidecar` (optional) | `8092` | `MMS_FA` + `WavLM-Base+` acoustic emphasis & rising-`?` intonation detection |
 
 ## API Contract
 
@@ -133,10 +133,38 @@ See [`examples/`](examples/) for:
 - [`untyped-gateway.nginx.conf`](examples/untyped-gateway.nginx.conf) — binds `127.0.0.1:8000` with `proxy_read_timeout 120s` (place behind your TLS reverse proxy / ingress so remote clients connect over `https://`)
 - [`untyped-gateway.env.example`](examples/untyped-gateway.env.example) — annotated gateway environment file
 
-## Optional Sidecars: Cleanup LLM & Experimental Prosody
+## Optional Sidecars: Cleanup LLM & Prosody
 
 - **Cleanup LLM (`CLEANUP_URL`):** point `CLEANUP_BACKEND=openai` and `CLEANUP_URL=http://127.0.0.1:8093/v1/chat/completions` at a local `llama-server` (or any OpenAI-compatible endpoint). If the cleanup server is stopped or times out (`CLEANUP_TIMEOUT_SECONDS`, default `15s`), the gateway returns the Whisper transcript with a warning.
-- **Prosody Sidecar (`PROSODY_URL`, experimental):** `prosody_sidecar/` provides inference for acoustic word emphasis (`*word*`) and rising-intonation questions (`?`). It requires two PyTorch checkpoints—`emphasis_bigru.pt` and `question_f0.pt`—inside `PROSODY_MODEL_DIR` (default `./models`). **Those trained weights and a training pipeline are not yet bundled in this repository.** Leave `PROSODY_URL` unset unless you have compatible checkpoints; basic transcription and cleanup work without it.
+- **Prosody Sidecar (`PROSODY_URL`):** `prosody_sidecar/` detects word-level emphasis (`*word*`) and rising-intonation declarative questions (`?`) using `torchaudio.pipelines.MMS_FA` + `microsoft/wavlm-base-plus` and two lightweight head checkpoints (~1.1 MB total) published at [`Jcashell/untyped-prosody`](https://huggingface.co/Jcashell/untyped-prosody) (English, **CC BY-NC 4.0**, trained with [`slprl/Stress-17K-raw`](https://huggingface.co/datasets/slprl/Stress-17K-raw) + single-speaker calibration).
+
+### Running the Prosody Sidecar
+
+```sh
+cd server
+python3 -m venv .prosody-venv
+.prosody-venv/bin/pip install -r prosody_sidecar/requirements.txt
+
+mkdir -p models
+curl -fsSL -o models/emphasis_bigru.pt \
+  https://huggingface.co/Jcashell/untyped-prosody/resolve/main/emphasis_bigru.pt
+curl -fsSL -o models/question_f0.pt \
+  https://huggingface.co/Jcashell/untyped-prosody/resolve/main/question_f0.pt
+
+sha256sum -c <<'EOF'
+bdee5805a2e405880548dbdaaa330415a96b38515407ec2191ba5d3ee4a08243  models/emphasis_bigru.pt
+695e276aeac4b0b52dee3a8a50afa8678c2a49b69e28ef8fcfbb2a01866feb28  models/question_f0.pt
+EOF
+
+# Use PROSODY_DEVICE=cpu if running without a CUDA GPU (~250-350 ms/clip on CPU, ~26 ms on RTX 2070 FP16)
+PROSODY_MODEL_DIR=./models \
+PROSODY_DEVICE=cuda \
+  .prosody-venv/bin/uvicorn prosody_sidecar.app:app --host 127.0.0.1 --port 8092
+```
+
+Then set `PROSODY_URL=http://127.0.0.1:8092/analyze` on `untyped_gateway`. Both checkpoints load with PyTorch `weights_only=True`. For standalone `*word*` tagging without a cleanup LLM, you can raise `PROSODY_EMPHASIS_THRESHOLD` (e.g. `0.50`–`0.60`, default `0.40`) if you want stricter precision. If the prosody sidecar is stopped or unreachable, basic dictation continues normally with a `prosody_unavailable` warning.
+
+> **Model & runtime licenses:** Untyped's source code is MIT-licensed. The prosody head weights (`Jcashell/untyped-prosody`) and Meta's runtime `MMS_FA` aligner are **CC BY-NC 4.0** (non-commercial); `microsoft/wavlm-base-plus` is under Microsoft's UniLM license.
 
 ## Opt-in Capture & Data Retention
 
