@@ -212,7 +212,7 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         Commands::Status => {
             let path = ClientConfig::config_path()?;
-            let signed_in = auth::has_stored_session();
+            let signed_in = auth::has_stored_session(&cfg);
             let daemon =
                 platform::send_daemon_command("status").unwrap_or_else(|_| "stopped".to_string());
             let gateway = match api::check_gateway_health(&cfg) {

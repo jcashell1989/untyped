@@ -34,6 +34,7 @@ class _OidcIssuerServer:
         self.jwks_path = jwks_path
         self.discovery_status = 200
         self.jwks_status = 200
+        self.advertised_issuer: str | None = None
         self.advertised_jwks_uri: str | None = None
         self.discovery_requests = 0
         self.jwks_requests = 0
@@ -52,8 +53,13 @@ class _OidcIssuerServer:
                         if server.advertised_jwks_uri is not None
                         else f"{server.issuer}{server.jwks_path}"
                     )
+                    issuer_val = (
+                        server.advertised_issuer
+                        if server.advertised_issuer is not None
+                        else server.issuer
+                    )
                     body = json.dumps(
-                        {"issuer": server.issuer, "jwks_uri": jwks_uri}
+                        {"issuer": issuer_val, "jwks_uri": jwks_uri}
                     ).encode()
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
@@ -201,3 +207,37 @@ def test_discovery_rejects_non_https_remote_jwks_uri(
     with pytest.raises(HTTPException) as raised:
         verifier.verify(_token(private_key, server.issuer))
     assert raised.value.status_code == 503
+
+
+def test_discovery_rejects_mismatched_issuer_and_cross_origin_jwks_uri(
+    issuer_server: tuple[Any, _OidcIssuerServer],
+) -> None:
+    from untyped_gateway.auth import _validate_discovered_jwks_url
+
+    private_key, server = issuer_server
+    server.advertised_issuer = "https://wrong-issuer.example.com"
+    verifier = TokenVerifier(
+        Settings(oidc_issuer=server.issuer, oidc_audience=AUDIENCE)
+    )
+
+    with pytest.raises(HTTPException) as raised:
+        verifier.verify(_token(private_key, server.issuer))
+    assert raised.value.status_code == 503
+
+    # Remote HTTPS issuer must not allow discovery to redirect to loopback or another origin.
+    for bad_jwks in (
+        "http://127.0.0.1:8090/jwks.json",
+        "https://127.0.0.1/jwks.json",
+        "https://other-host.example.com/jwks.json",
+    ):
+        with pytest.raises(ValueError):
+            _validate_discovered_jwks_url("https://auth.example.com", bad_jwks)
+
+    # Same-origin HTTPS jwks_uri passes.
+    assert (
+        _validate_discovered_jwks_url(
+            "https://auth.example.com/realms/main",
+            "https://auth.example.com/realms/main/protocol/openid-connect/certs",
+        )
+        == "https://auth.example.com/realms/main/protocol/openid-connect/certs"
+    )

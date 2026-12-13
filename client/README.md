@@ -37,7 +37,6 @@ untyped status
 Grant permissions in **System Settings → Privacy & Security** on first use:
 - **Microphone** (for `Untyped.app`)
 - **Accessibility** and **Input Monitoring** (for push-to-talk `CGEventTap` + `Cmd+V` paste)
-- **Automation → System Events** (for active-window detection and wrong-window paste protection)
 
 ### Push-to-talk behavior on macOS
 
@@ -104,7 +103,7 @@ Or in KDE Global Shortcuts (**System Settings → Keyboard → Shortcuts → Add
 
 - **`gateway ... [not ready (online, transcription service unavailable)]`:** the gateway is reachable, but its upstream `whisper-server` is stopped or still loading its model.
 - **`skipping upload: captured audio is silent` (in daemon stderr/logs):** check the active microphone, hardware mute, or macOS Microphone TCC permission.
-- **`active window changed during dictation` or `could not confirm destination window`:** Untyped refused to paste into an uncertain/changed window and left your transcript on the clipboard so you can press `Cmd+V` / `Ctrl+V` manually. On KDE Wayland, install `kdotool`; on macOS, ensure `Untyped.app` is allowed to control System Events.
+- **`active window changed during dictation` or `could not confirm destination window`:** Untyped refused to paste into an uncertain/changed window and left your transcript on the clipboard so you can press `Cmd+V` / `Ctrl+V` manually. On KDE Wayland, install `kdotool`; on macOS, ensure a normal application window is focused when starting dictation.
 - **`copied transcript to clipboard, but paste tool failed`:** `ydotool`/`wtype` (Wayland) or `xdotool` (X11) failed; your transcript remains on the clipboard for manual paste.
 
 ## Useful CLI Commands

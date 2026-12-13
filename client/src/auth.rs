@@ -20,6 +20,26 @@ struct StoredTokens {
     access_token: String,
     refresh_token: Option<String>,
     expires_at: u64,
+    #[serde(default)]
+    gateway_url: Option<String>,
+    #[serde(default)]
+    oidc_issuer: Option<String>,
+    #[serde(default)]
+    oidc_client_id: Option<String>,
+    #[serde(default)]
+    oidc_audience: Option<String>,
+}
+
+impl StoredTokens {
+    fn matches_config(&self, cfg: &ClientConfig) -> bool {
+        fn norm(s: &str) -> &str {
+            s.trim().trim_end_matches('/')
+        }
+        self.gateway_url.as_deref().map(norm) == Some(norm(&cfg.gateway_url))
+            && self.oidc_issuer.as_deref().map(norm) == Some(norm(&cfg.oidc_issuer))
+            && self.oidc_client_id.as_deref().map(str::trim) == Some(cfg.oidc_client_id.trim())
+            && self.oidc_audience.as_deref().map(str::trim) == Some(cfg.oidc_audience.trim())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -296,6 +316,13 @@ fn load_tokens() -> Result<Option<StoredTokens>, String> {
     }
 }
 
+fn load_tokens_for_config(cfg: &ClientConfig) -> Result<Option<StoredTokens>, String> {
+    match load_tokens()? {
+        Some(tokens) if tokens.matches_config(cfg) => Ok(Some(tokens)),
+        _ => Ok(None),
+    }
+}
+
 pub fn logout() -> Result<(), String> {
     let entry = keyring_entry()?;
     match entry.delete_credential() {
@@ -304,8 +331,8 @@ pub fn logout() -> Result<(), String> {
     }
 }
 
-pub fn has_stored_session() -> bool {
-    matches!(load_tokens(), Ok(Some(_)))
+pub fn has_stored_session(cfg: &ClientConfig) -> bool {
+    matches!(load_tokens_for_config(cfg), Ok(Some(_)))
 }
 
 fn open_browser(url: &str) -> Result<(), String> {
@@ -522,6 +549,10 @@ pub fn login(cfg: &ClientConfig) -> Result<(), String> {
         refresh_token: token_resp.refresh_token,
         expires_at: now_unix_seconds()
             .saturating_add(expires_in.saturating_sub(TOKEN_SKEW_SECONDS)),
+        gateway_url: Some(cfg.gateway_url.trim().trim_end_matches('/').to_string()),
+        oidc_issuer: Some(cfg.oidc_issuer.trim().trim_end_matches('/').to_string()),
+        oidc_client_id: Some(cfg.oidc_client_id.trim().to_string()),
+        oidc_audience: Some(cfg.oidc_audience.trim().to_string()),
     };
     save_tokens(&stored)
 }
@@ -552,6 +583,10 @@ fn refresh_tokens(cfg: &ClientConfig, refresh_token: &str) -> Result<StoredToken
             .or_else(|| Some(refresh_token.to_string())),
         expires_at: now_unix_seconds()
             .saturating_add(expires_in.saturating_sub(TOKEN_SKEW_SECONDS)),
+        gateway_url: Some(cfg.gateway_url.trim().trim_end_matches('/').to_string()),
+        oidc_issuer: Some(cfg.oidc_issuer.trim().trim_end_matches('/').to_string()),
+        oidc_client_id: Some(cfg.oidc_client_id.trim().to_string()),
+        oidc_audience: Some(cfg.oidc_audience.trim().to_string()),
     };
     save_tokens(&updated)?;
     Ok(updated)
@@ -566,8 +601,10 @@ pub fn get_valid_access_token(cfg: &ClientConfig, force_refresh: bool) -> Result
         }
     }
 
-    let stored =
-        load_tokens()?.ok_or_else(|| "not signed in; run `untyped login` first".to_string())?;
+    let stored = load_tokens_for_config(cfg)?.ok_or_else(|| {
+        "not signed in for the configured gateway/OIDC settings; run `untyped login` first"
+            .to_string()
+    })?;
 
     if !force_refresh && now_unix_seconds() < stored.expires_at {
         return Ok(stored.access_token);
@@ -591,6 +628,50 @@ mod tests {
             pkce_challenge(verifier),
             "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
         );
+    }
+
+    #[test]
+    fn stored_tokens_are_scoped_to_gateway_and_oidc_identity() {
+        let base_cfg = ClientConfig {
+            gateway_url: "https://dictate.example.com/".to_string(),
+            oidc_issuer: "https://auth.example.com/".to_string(),
+            oidc_client_id: "untyped-client".to_string(),
+            oidc_audience: "untyped-api".to_string(),
+            ..Default::default()
+        };
+        let scoped = StoredTokens {
+            access_token: "tok".to_string(),
+            refresh_token: Some("ref".to_string()),
+            expires_at: 9_999_999_999,
+            gateway_url: Some("https://dictate.example.com".to_string()),
+            oidc_issuer: Some("https://auth.example.com".to_string()),
+            oidc_client_id: Some("untyped-client".to_string()),
+            oidc_audience: Some("untyped-api".to_string()),
+        };
+        assert!(scoped.matches_config(&base_cfg));
+
+        let mut changed_gateway = base_cfg.clone();
+        changed_gateway.gateway_url = "https://other-gateway.example.com".to_string();
+        assert!(!scoped.matches_config(&changed_gateway));
+
+        let mut changed_issuer = base_cfg.clone();
+        changed_issuer.oidc_issuer = "https://other-auth.example.com".to_string();
+        assert!(!scoped.matches_config(&changed_issuer));
+
+        let mut changed_client = base_cfg.clone();
+        changed_client.oidc_client_id = "other-client".to_string();
+        assert!(!scoped.matches_config(&changed_client));
+
+        let mut changed_aud = base_cfg.clone();
+        changed_aud.oidc_audience = "other-api".to_string();
+        assert!(!scoped.matches_config(&changed_aud));
+
+        // Legacy unscoped tokens must require re-authentication.
+        let legacy: StoredTokens = serde_json::from_str(
+            r#"{"access_token":"tok","refresh_token":"ref","expires_at":9999999999}"#,
+        )
+        .expect("parse legacy tokens");
+        assert!(!legacy.matches_config(&base_cfg));
     }
 
     #[test]

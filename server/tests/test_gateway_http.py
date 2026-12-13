@@ -221,3 +221,43 @@ def test_readyz_tracks_whisper_availability_without_disclosing_upstream() -> Non
         assert ready.status_code == 200
         assert ready.json() == {"status": "ready", "whisper": "ready"}
 
+
+def test_readyz_fails_closed_on_non_ok_health_and_preserves_path_prefix() -> None:
+    from untyped_gateway.pipeline import _whisper_health_url
+
+    assert (
+        _whisper_health_url("http://127.0.0.1:8090/whisper/inference")
+        == "http://127.0.0.1:8090/whisper/health"
+    )
+    assert (
+        _whisper_health_url("http://127.0.0.1:8090/inference")
+        == "http://127.0.0.1:8090/health"
+    )
+
+    for status_code, body in (
+        (404, "not found"),
+        (401, "unauthorized"),
+        (405, "method not allowed"),
+        (302, ""),
+        (200, "<html>not json</html>"),
+        (200, '{"status":"loading"}'),
+    ):
+
+        def handler(
+            request: httpx.Request, code: int = status_code, payload: str = body
+        ) -> httpx.Response:
+            assert str(request.url) == "http://127.0.0.1:8090/whisper/health"
+            return httpx.Response(code, content=payload.encode())
+
+        cfg = Settings(
+            environment="test",
+            allow_insecure_dev_auth=True,
+            whisper_url="http://127.0.0.1:8090/whisper/inference",
+        )
+        app = create_app(cfg)
+        with TestClient(app) as client:
+            mock_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+            app.state.pipeline = DictationPipeline(cfg, client=mock_http)
+            resp = client.get("/readyz")
+            assert resp.status_code == 503, f"expected 503 for {status_code}/{body!r}"
+            assert resp.json() == {"status": "not_ready", "whisper": "unavailable"}

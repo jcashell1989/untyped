@@ -927,3 +927,37 @@ def test_apply_emphasis_does_not_transfer_deleted_or_ambiguous_stress() -> None:
         == "Send it."
     )
 
+
+def test_apply_emphasis_handles_contractions_and_reordered_clauses() -> None:
+    contraction_scores = (
+        {"word": "Um,", "score": 0.05, "stressed": False},
+        {"word": "don't", "score": 0.92, "stressed": True},
+        {"word": "ship", "score": 0.12, "stressed": False},
+        {"word": "yet", "score": 0.10, "stressed": False},
+    )
+    assert (
+        apply_emphasis(
+            "Don't ship yet.",
+            ("don't",),
+            (("don't", 0),),
+            raw_text="Um, don't ship yet",
+            word_scores=contraction_scores,
+        )
+        == "*Don't* ship yet."
+    )
+
+    reordered_scores = (
+        {"word": "Tomorrow,", "score": 0.91, "stressed": True},
+        {"word": "we", "score": 0.08, "stressed": False},
+        {"word": "deploy", "score": 0.12, "stressed": False},
+    )
+    assert (
+        apply_emphasis(
+            "We deploy tomorrow.",
+            ("Tomorrow",),
+            (("Tomorrow", 0),),
+            raw_text="Tomorrow, we deploy",
+            word_scores=reordered_scores,
+        )
+        == "We deploy tomorrow."
+    )

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import jwt
@@ -30,6 +31,52 @@ ALLOWED_JWT_ALGORITHMS = ("RS256", "ES256")
 MAX_BEARER_TOKEN_LENGTH = 16 * 1024
 DISCOVERY_CACHE_SECONDS = 300.0
 DISCOVERY_TIMEOUT_SECONDS = 10.0
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _normalized_port(scheme: str, port: int | None) -> int | None:
+    if port is not None:
+        return port
+    if scheme == "https":
+        return 443
+    if scheme == "http":
+        return 80
+    return None
+
+
+def _validate_discovered_jwks_url(issuer_url: str, jwks_uri: str) -> str:
+    """Validate a discovered jwks_uri against the configured issuer origin.
+
+    Operators with legitimate separate signing-key hosts should configure
+    OIDC_JWKS_URL explicitly instead of relying on cross-origin discovery.
+    """
+    validated = validate_auth_url(jwks_uri, field_name="OIDC_JWKS_URL")
+    issuer_parts = urlsplit(issuer_url.strip())
+    jwks_parts = urlsplit(validated)
+
+    issuer_scheme = issuer_parts.scheme.lower()
+    jwks_scheme = jwks_parts.scheme.lower()
+    issuer_host = (issuer_parts.hostname or "").lower()
+    jwks_host = (jwks_parts.hostname or "").lower()
+    issuer_is_loopback = issuer_host in _LOOPBACK_HOSTS
+
+    if not issuer_is_loopback:
+        if jwks_scheme != "https":
+            raise ValueError("Discovered jwks_uri must use https:// for non-loopback issuers")
+        if jwks_host in _LOOPBACK_HOSTS:
+            raise ValueError("Discovered jwks_uri must not target loopback for non-loopback issuers")
+
+    if (
+        jwks_scheme != issuer_scheme
+        or jwks_host != issuer_host
+        or _normalized_port(jwks_scheme, jwks_parts.port)
+        != _normalized_port(issuer_scheme, issuer_parts.port)
+    ):
+        raise ValueError(
+            "Discovered jwks_uri must match the configured OIDC_ISSUER origin "
+            "(set OIDC_JWKS_URL explicitly for separate key hosts)"
+        )
+    return validated
 
 
 class TokenVerifier:
@@ -90,7 +137,25 @@ class TokenVerifier:
                 status_code=503, detail="OIDC authentication is misconfigured"
             ) from exc
 
-        jwks_uri = payload.get("jwks_uri") if isinstance(payload, dict) else None
+        if not isinstance(payload, dict):
+            self._drop_cached_keys()
+            raise HTTPException(
+                status_code=503, detail="OIDC authentication is misconfigured"
+            )
+
+        # OpenID Connect Discovery 1.0 §4.3: returned issuer must match configured issuer.
+        discovered_issuer = payload.get("issuer")
+        if (
+            not isinstance(discovered_issuer, str)
+            or not discovered_issuer.strip()
+            or discovered_issuer.rstrip("/") != issuer.rstrip("/")
+        ):
+            self._drop_cached_keys()
+            raise HTTPException(
+                status_code=503, detail="OIDC authentication is misconfigured"
+            )
+
+        jwks_uri = payload.get("jwks_uri")
         if not isinstance(jwks_uri, str) or not jwks_uri.strip():
             self._drop_cached_keys()
             raise HTTPException(
@@ -98,7 +163,7 @@ class TokenVerifier:
             )
 
         try:
-            validated = validate_auth_url(jwks_uri, field_name="OIDC_JWKS_URL")
+            validated = _validate_discovered_jwks_url(issuer, jwks_uri)
         except ValueError as exc:
             self._drop_cached_keys()
             raise HTTPException(

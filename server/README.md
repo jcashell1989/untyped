@@ -90,7 +90,7 @@ Configure a **public OIDC PKCE (`S256`) client** in your identity provider (test
 - **Redirect URI:** `http://127.0.0.1:42137/callback`
 - **Access token format:** signed **JWT** (`RS256` or `ES256`, not opaque) containing `sub`, `iss`, `aud`, `iat`, and `exp` claims
 - **Audience (`aud`):** must include your configured `OIDC_AUDIENCE` (for example `untyped-api`)
-- **Scopes:** `openid` (plus `offline_access` if you want automatic silent refresh)
+- **Scopes:** `openid` and `offline_access` (the desktop client requests `openid offline_access` for silent token refresh)
 
 #### Example: Authelia client configuration
 
@@ -122,8 +122,8 @@ identity_providers:
 
 Set `OIDC_ISSUER` and `OIDC_AUDIENCE` in `/etc/untyped-gateway.env` (see [`examples/untyped-gateway.env.example`](examples/untyped-gateway.env.example)):
 
-- By default, `untyped_gateway` discovers `jwks_uri` automatically from `${OIDC_ISSUER}/.well-known/openid-configuration` (falling back to `${OIDC_ISSUER}/jwks.json` only if discovery returns `404`). This handles providers that publish keys at non-default paths (such as Keycloak's `/protocol/openid-connect/certs` or Pocket ID's `/.well-known/jwks.json`).
-- You can also pin `OIDC_JWKS_URL` explicitly to skip discovery and override the signing-key URL. Both `OIDC_ISSUER` and `OIDC_JWKS_URL` must use `https://` (loopback `http://` is permitted only for local testing).
+- By default, `untyped_gateway` discovers `jwks_uri` automatically from `${OIDC_ISSUER}/.well-known/openid-configuration` (verifying exact `issuer` match and same-origin `jwks_uri`, falling back to `${OIDC_ISSUER}/jwks.json` only if discovery returns `404`). This handles self-hosted providers that publish keys at non-default paths on the issuer origin (such as Keycloak's `/protocol/openid-connect/certs` or Pocket ID's `/.well-known/jwks.json`).
+- If your provider serves signing keys from a separate host (different origin from `OIDC_ISSUER`), or if you want to skip discovery, set `OIDC_JWKS_URL` explicitly. Both `OIDC_ISSUER` and `OIDC_JWKS_URL` must use `https://` (loopback `http://` is permitted only for local testing).
 
 ### Reverse Proxy & systemd Units
 
@@ -133,16 +133,24 @@ See [`examples/`](examples/) for:
 - [`untyped-gateway.nginx.conf`](examples/untyped-gateway.nginx.conf) — binds `127.0.0.1:8000` with `proxy_read_timeout 120s` (place behind your TLS reverse proxy / ingress so remote clients connect over `https://`)
 - [`untyped-gateway.env.example`](examples/untyped-gateway.env.example) — annotated gateway environment file
 
-## Optional Sidecars: Cleanup LLM & Prosody
+## Optional Sidecars: Cleanup LLM & Prosody (Experimental)
 
 - **Cleanup LLM (`CLEANUP_URL`):** point `CLEANUP_BACKEND=openai` and `CLEANUP_URL=http://127.0.0.1:8093/v1/chat/completions` at a local `llama-server` (or any OpenAI-compatible endpoint). If the cleanup server is stopped or times out (`CLEANUP_TIMEOUT_SECONDS`, default `15s`), the gateway returns the Whisper transcript with a warning.
-- **Prosody Sidecar (`PROSODY_URL`):** `prosody_sidecar/` detects word-level emphasis (`*word*`) and rising-intonation declarative questions (`?`) using `torchaudio.pipelines.MMS_FA` + `microsoft/wavlm-base-plus` and two lightweight head checkpoints (~1.1 MB total) published at [`Jcashell/untyped-prosody`](https://huggingface.co/Jcashell/untyped-prosody) (English, **CC BY-NC 4.0**, trained with [`slprl/Stress-17K-raw`](https://huggingface.co/datasets/slprl/Stress-17K-raw) + single-speaker calibration).
+- **Prosody Sidecar (`PROSODY_URL`, optional/experimental):** `prosody_sidecar/` detects word-level emphasis (`*word*`) and rising-intonation declarative questions (`?`) using `torchaudio.pipelines.MMS_FA` + `microsoft/wavlm-base-plus` and two lightweight head checkpoints (~1.1 MB total) published at [`Jcashell/untyped-prosody`](https://huggingface.co/Jcashell/untyped-prosody) (English, **CC BY-NC 4.0**, trained with [`slprl/Stress-17K-raw`](https://huggingface.co/datasets/slprl/Stress-17K-raw) + single-speaker calibration).
 
 ### Running the Prosody Sidecar
+
+Install PyTorch and `torchaudio` for your hardware first (tested with PyTorch 2.6–2.8), then install `prosody_sidecar/requirements.txt`:
 
 ```sh
 cd server
 python3 -m venv .prosody-venv
+
+# CPU-only install:
+.prosody-venv/bin/pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+# Or CUDA 12.6 GPU install (comment out the CPU line above):
+# .prosody-venv/bin/pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu126
+
 .prosody-venv/bin/pip install -r prosody_sidecar/requirements.txt
 
 mkdir -p models
@@ -164,7 +172,7 @@ PROSODY_DEVICE=cuda \
 
 Then set `PROSODY_URL=http://127.0.0.1:8092/analyze` on `untyped_gateway`. Both checkpoints load with PyTorch `weights_only=True`. For standalone `*word*` tagging without a cleanup LLM, you can raise `PROSODY_EMPHASIS_THRESHOLD` (e.g. `0.50`–`0.60`, default `0.40`) if you want stricter precision. If the prosody sidecar is stopped or unreachable, basic dictation continues normally with a `prosody_unavailable` warning.
 
-> **Model & runtime licenses:** Untyped's source code is MIT-licensed. The prosody head weights (`Jcashell/untyped-prosody`) and Meta's runtime `MMS_FA` aligner are **CC BY-NC 4.0** (non-commercial); `microsoft/wavlm-base-plus` is under Microsoft's UniLM license.
+> **Model & runtime licenses:** Untyped's source code is MIT-licensed. The prosody head weights (`Jcashell/untyped-prosody`) and Meta's runtime `MMS_FA` aligner are **CC BY-NC 4.0** (non-commercial); `microsoft/wavlm-base-plus` is licensed under Microsoft's [UniSpeech license](https://github.com/microsoft/UniSpeech/blob/main/LICENSE) (**CC BY-SA 3.0**).
 
 ## Opt-in Capture & Data Retention
 

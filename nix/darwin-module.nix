@@ -131,9 +131,9 @@ in
 
       untyped_app_changed=0
       untyped_config_changed=0
-      if [ -L "$untyped_app" ] || [ -L "$untyped_app/Contents" ] || [ -L "$untyped_app/Contents/MacOS" ] || [ -L "$untyped_app/Contents/Resources" ] || [ -L "$untyped_bin" ] || [ -L "$untyped_plist" ] || [ -L "$untyped_stamp" ]; then
+      if [ -L "$untyped_app" ] || [ -L "$untyped_app/Contents" ] || [ -L "$untyped_app/Contents/MacOS" ] || [ -L "$untyped_app/Contents/Resources" ] || [ -L "$untyped_app/Contents/_CodeSignature" ] || [ -L "$untyped_bin" ] || [ -L "$untyped_plist" ] || [ -L "$untyped_stamp" ]; then
         untyped_app_changed=1
-      elif [ ! -O "$untyped_app" ] || [ ! -f "$untyped_bin" ] || [ ! -O "$untyped_bin" ] || [ ! -f "$untyped_plist" ] || [ ! -O "$untyped_plist" ] || [ ! -f "$untyped_stamp" ] || [ ! -O "$untyped_stamp" ] || ! cmp -s "${appStamp}" "$untyped_stamp"; then
+      elif [ ! -O "$untyped_app" ] || [ ! -O "$untyped_app/Contents" ] || [ ! -O "$untyped_app/Contents/MacOS" ] || [ ! -O "$untyped_app/Contents/Resources" ] || [ ! -f "$untyped_bin" ] || [ ! -O "$untyped_bin" ] || [ ! -f "$untyped_plist" ] || [ ! -O "$untyped_plist" ] || [ ! -f "$untyped_stamp" ] || [ ! -O "$untyped_stamp" ] || ! cmp -s "${appStamp}" "$untyped_stamp"; then
         untyped_app_changed=1
       fi
 
@@ -150,7 +150,7 @@ in
         /bin/chmod -R go-w,a+rX "$tmp_app"
         /bin/rm -rf -- "$untyped_app"
         /bin/mv "$tmp_app" "$untyped_app"
-      elif ! /usr/bin/sudo -u "$untyped_user" /bin/test -x "$untyped_bin" || ! /usr/bin/sudo -u "$untyped_user" /bin/test -r "$untyped_plist"; then
+      elif ! /usr/bin/sudo -u "$untyped_user" /bin/test -x "$untyped_bin" || ! /usr/bin/sudo -u "$untyped_user" /bin/test -r "$untyped_plist" || [ -n "$(/usr/bin/find "$untyped_app" -perm +022 -print -quit 2>/dev/null)" ]; then
         /usr/sbin/chown -R root:wheel "$untyped_app"
         /bin/chmod -R go-w,a+rX "$untyped_app"
         /bin/chmod 0755 "$untyped_app" "$untyped_app/Contents" "$untyped_app/Contents/MacOS" "$untyped_app/Contents/Resources" "$untyped_bin"

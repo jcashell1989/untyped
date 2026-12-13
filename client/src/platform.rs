@@ -5,6 +5,7 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,10 +17,11 @@ use crate::wav;
 
 const MIN_RECORDING_MS: u128 = 250;
 const RELEASE_TAIL_MS: u64 = 150;
-const CLIPBOARD_RESTORE_DELAY_MS: u64 = 300;
+const CLIPBOARD_RESTORE_DELAY_MS: u64 = 500;
 const DAEMON_CONTROL_TIMEOUT_SECS: u64 = 10;
-const DAEMON_DICTATE_TIMEOUT_SECS: u64 = 125;
+const DAEMON_DICTATE_TIMEOUT_SECS: u64 = 150;
 const MAX_DAEMON_REPLY_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_CONCURRENT_SOCKET_CLIENTS: usize = 16;
 
 #[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,49 +254,17 @@ pub struct ActiveWindow {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn parse_macos_active_window(stdout: &str) -> ActiveWindow {
-    let mut lines = stdout.lines();
-    let app_name = lines
-        .next()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    let pid = lines.next().map(str::trim).filter(|s| !s.is_empty());
-    let win_name = lines.next().map(str::trim).unwrap_or("");
-    let window_id = pid.map(|p| format!("macos:{p}:{win_name}"));
-    ActiveWindow {
-        app_name,
-        window_id,
+fn format_macos_window_id(pid: i64, window_number: i64) -> Option<String> {
+    if pid > 0 && window_number > 0 {
+        Some(format!("macos:{pid}:{window_number}"))
+    } else {
+        None
     }
 }
 
 #[cfg(target_os = "macos")]
 pub fn active_window() -> ActiveWindow {
-    let output = Command::new("osascript")
-        .args([
-            "-e",
-            concat!(
-                "tell application \"System Events\"\n",
-                "  set p to first application process whose frontmost is true\n",
-                "  set appName to name of p\n",
-                "  set pidVal to unix id of p\n",
-                "  set winName to \"\"\n",
-                "  try\n",
-                "    set winName to name of front window of p\n",
-                "  end try\n",
-                "  return appName & linefeed & (pidVal as text) & linefeed & winName\n",
-                "end tell"
-            ),
-        ])
-        .stderr(Stdio::null())
-        .output();
-    let Ok(output) = output else {
-        return ActiveWindow::default();
-    };
-    if !output.status.success() {
-        return ActiveWindow::default();
-    }
-    parse_macos_active_window(&String::from_utf8_lossy(&output.stdout))
+    macos_native::frontmost_window()
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -355,6 +325,8 @@ pub fn active_window() -> ActiveWindow {
         }
     };
 
+    let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+
     if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
         if let Some(json) = try_cmd("hyprctl", &["activewindow", "-j"]) {
             let parsed = parse_hyprctl_active_window(&json);
@@ -372,12 +344,16 @@ pub fn active_window() -> ActiveWindow {
         };
     }
 
-    if let Some(id) = try_cmd("xdotool", &["getactivewindow"]) {
-        let app_name = try_cmd("xdotool", &["getactivewindow", "getwindowclassname"]);
-        return ActiveWindow {
-            app_name,
-            window_id: Some(format!("x11:{id}")),
-        };
+    // Never trust XWayland `xdotool` window IDs under Wayland: they cannot confirm
+    // which native Wayland window currently has input focus.
+    if !is_wayland {
+        if let Some(id) = try_cmd("xdotool", &["getactivewindow"]) {
+            let app_name = try_cmd("xdotool", &["getactivewindow", "getwindowclassname"]);
+            return ActiveWindow {
+                app_name,
+                window_id: Some(format!("x11:{id}")),
+            };
+        }
     }
 
     ActiveWindow::default()
@@ -505,6 +481,7 @@ enum ClipboardSnapshot {
         mime_type: Option<String>,
         bytes: Vec<u8>,
     },
+    Unreadable(String),
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -567,13 +544,19 @@ fn copy_to_clipboard(_text: &str) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 fn snapshot_clipboard() -> ClipboardSnapshot {
-    let out = Command::new("pbpaste").stderr(Stdio::null()).output();
-    match out {
-        Ok(o) if o.status.success() && !o.stdout.is_empty() => ClipboardSnapshot::Content {
-            mime_type: None,
-            bytes: o.stdout,
-        },
-        _ => ClipboardSnapshot::Empty,
+    match Command::new("pbpaste").output() {
+        Ok(o) if o.status.success() => {
+            if o.stdout.is_empty() {
+                ClipboardSnapshot::Empty
+            } else {
+                ClipboardSnapshot::Content {
+                    mime_type: None,
+                    bytes: o.stdout,
+                }
+            }
+        }
+        Ok(o) => ClipboardSnapshot::Unreadable(format!("pbpaste exited with {}", o.status)),
+        Err(err) => ClipboardSnapshot::Unreadable(format!("failed launching pbpaste: {err}")),
     }
 }
 
@@ -588,21 +571,20 @@ fn read_current_clipboard_text() -> Option<Vec<u8>> {
 }
 
 #[cfg(target_os = "macos")]
-fn restore_clipboard_snapshot(snapshot: &ClipboardSnapshot) {
+fn restore_clipboard_snapshot(snapshot: &ClipboardSnapshot) -> Result<(), String> {
     match snapshot {
-        ClipboardSnapshot::Empty => {
-            let _ = write_stdin_command("pbcopy", &[], &[]);
-        }
-        ClipboardSnapshot::Content { bytes, .. } => {
-            let _ = write_stdin_command("pbcopy", &[], bytes);
-        }
+        ClipboardSnapshot::Empty => write_stdin_command("pbcopy", &[], &[]),
+        ClipboardSnapshot::Content { bytes, .. } => write_stdin_command("pbcopy", &[], bytes),
+        ClipboardSnapshot::Unreadable(reason) => Err(format!(
+            "previous clipboard could not be captured before paste ({reason})"
+        )),
     }
 }
 
 #[cfg(target_os = "macos")]
 pub fn inject_text(
     text: &str,
-    _app_name: Option<&str>,
+    expected_window: Option<&ActiveWindow>,
     restore_clipboard: bool,
 ) -> Result<(), String> {
     let previous = if restore_clipboard {
@@ -613,71 +595,119 @@ pub fn inject_text(
 
     copy_to_clipboard(text)?;
     thread::sleep(Duration::from_millis(20));
-    macos_native::send_cmd_v();
+
+    if let Some(started) = expected_window {
+        let current = active_window();
+        verify_paste_destination(started, &current)?;
+    }
+
+    if let Err(err) = macos_native::send_cmd_v() {
+        return Err(format!(
+            "copied transcript to clipboard, but macOS Cmd+V paste failed: {err}"
+        ));
+    }
 
     if let Some(prev) = previous {
         thread::sleep(Duration::from_millis(CLIPBOARD_RESTORE_DELAY_MS));
         if read_current_clipboard_text().as_deref() == Some(text.as_bytes()) {
-            restore_clipboard_snapshot(&prev);
+            if let Err(err) = restore_clipboard_snapshot(&prev) {
+                eprintln!("warning: failed restoring previous clipboard: {err}");
+            }
         }
     }
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
+fn is_empty_wayland_clipboard_stderr(stderr: &[u8]) -> bool {
+    let msg = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    msg.contains("nothing is copied") || msg.contains("no selection")
+}
+
+#[cfg(target_os = "linux")]
+fn is_empty_xclip_stderr(stderr: &[u8]) -> bool {
+    let msg = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    msg.contains("target string not available")
+        || msg.contains("selection") && msg.contains("empty")
+}
+
+#[cfg(target_os = "linux")]
 fn snapshot_clipboard(is_wayland: bool) -> ClipboardSnapshot {
     if is_wayland {
-        if let Ok(types_out) = Command::new("wl-paste")
-            .arg("--list-types")
-            .stderr(Stdio::null())
-            .output()
-        {
-            if types_out.status.success() {
+        match Command::new("wl-paste").arg("--list-types").output() {
+            Ok(types_out) if types_out.status.success() => {
                 let types_str = String::from_utf8_lossy(&types_out.stdout);
                 let Some(mime) = pick_wayland_mime_type(&types_str) else {
                     return ClipboardSnapshot::Empty;
                 };
-                if let Ok(data_out) = Command::new("wl-paste")
+                match Command::new("wl-paste")
                     .args(["--no-newline", "--type", &mime])
-                    .stderr(Stdio::null())
                     .output()
                 {
-                    if data_out.status.success() && !data_out.stdout.is_empty() {
-                        return ClipboardSnapshot::Content {
-                            mime_type: Some(mime),
-                            bytes: data_out.stdout,
-                        };
+                    Ok(data_out) if data_out.status.success() => {
+                        if data_out.stdout.is_empty() {
+                            ClipboardSnapshot::Empty
+                        } else {
+                            ClipboardSnapshot::Content {
+                                mime_type: Some(mime),
+                                bytes: data_out.stdout,
+                            }
+                        }
+                    }
+                    Ok(data_out) => ClipboardSnapshot::Unreadable(format!(
+                        "wl-paste --type {mime} exited with {}",
+                        data_out.status
+                    )),
+                    Err(err) => ClipboardSnapshot::Unreadable(format!(
+                        "failed launching wl-paste for {mime}: {err}"
+                    )),
+                }
+            }
+            Ok(types_out) if is_empty_wayland_clipboard_stderr(&types_out.stderr) => {
+                ClipboardSnapshot::Empty
+            }
+            Ok(types_out) => match Command::new("wl-paste").arg("--no-newline").output() {
+                Ok(out) if out.status.success() => {
+                    if out.stdout.is_empty() {
+                        ClipboardSnapshot::Empty
+                    } else {
+                        ClipboardSnapshot::Content {
+                            mime_type: None,
+                            bytes: out.stdout,
+                        }
                     }
                 }
-                return ClipboardSnapshot::Empty;
-            }
-        }
-        match Command::new("wl-paste")
-            .arg("--no-newline")
-            .stderr(Stdio::null())
-            .output()
-        {
-            Ok(out) if out.status.success() && !out.stdout.is_empty() => {
-                ClipboardSnapshot::Content {
-                    mime_type: None,
-                    bytes: out.stdout,
+                Ok(out) if is_empty_wayland_clipboard_stderr(&out.stderr) => {
+                    ClipboardSnapshot::Empty
                 }
-            }
-            _ => ClipboardSnapshot::Empty,
+                Ok(out) => ClipboardSnapshot::Unreadable(format!(
+                    "wl-paste exited with {} (list-types: {})",
+                    out.status, types_out.status
+                )),
+                Err(err) => {
+                    ClipboardSnapshot::Unreadable(format!("failed launching wl-paste: {err}"))
+                }
+            },
+            Err(err) => ClipboardSnapshot::Unreadable(format!("failed launching wl-paste: {err}")),
         }
     } else {
         match Command::new("xclip")
             .args(["-o", "-selection", "clipboard"])
-            .stderr(Stdio::null())
             .output()
         {
-            Ok(out) if out.status.success() && !out.stdout.is_empty() => {
-                ClipboardSnapshot::Content {
-                    mime_type: None,
-                    bytes: out.stdout,
+            Ok(out) if out.status.success() => {
+                if out.stdout.is_empty() {
+                    ClipboardSnapshot::Empty
+                } else {
+                    ClipboardSnapshot::Content {
+                        mime_type: None,
+                        bytes: out.stdout,
+                    }
                 }
             }
-            _ => ClipboardSnapshot::Empty,
+            Ok(out) if is_empty_xclip_stderr(&out.stderr) => ClipboardSnapshot::Empty,
+            Ok(out) => ClipboardSnapshot::Unreadable(format!("xclip exited with {}", out.status)),
+            Err(err) => ClipboardSnapshot::Unreadable(format!("failed launching xclip: {err}")),
         }
     }
 }
@@ -704,38 +734,48 @@ fn read_current_clipboard_text(is_wayland: bool) -> Option<Vec<u8>> {
 }
 
 #[cfg(target_os = "linux")]
-fn restore_clipboard_snapshot(is_wayland: bool, snapshot: &ClipboardSnapshot) {
+fn restore_clipboard_snapshot(
+    is_wayland: bool,
+    snapshot: &ClipboardSnapshot,
+) -> Result<(), String> {
     if is_wayland {
         match snapshot {
             ClipboardSnapshot::Empty => {
-                let _ = Command::new("wl-copy")
+                let status = Command::new("wl-copy")
                     .arg("--clear")
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .status();
+                    .status()
+                    .map_err(|err| format!("failed launching wl-copy --clear: {err}"))?;
+                if !status.success() {
+                    return Err(format!("wl-copy --clear exited with {status}"));
+                }
+                Ok(())
             }
             ClipboardSnapshot::Content {
                 mime_type: Some(mime),
                 bytes,
-            } => {
-                let _ = write_stdin_command("wl-copy", &["--type", mime], bytes);
-            }
+            } => write_stdin_command("wl-copy", &["--type", mime], bytes),
             ClipboardSnapshot::Content {
                 mime_type: None,
                 bytes,
-            } => {
-                let _ = write_stdin_command("wl-copy", &[], bytes);
-            }
+            } => write_stdin_command("wl-copy", &[], bytes),
+            ClipboardSnapshot::Unreadable(reason) => Err(format!(
+                "previous clipboard could not be captured before paste ({reason})"
+            )),
         }
     } else {
         match snapshot {
             ClipboardSnapshot::Empty => {
-                let _ = write_stdin_command("xclip", &["-i", "-selection", "clipboard"], &[]);
+                write_stdin_command("xclip", &["-i", "-selection", "clipboard"], &[])
             }
             ClipboardSnapshot::Content { bytes, .. } => {
-                let _ = write_stdin_command("xclip", &["-i", "-selection", "clipboard"], bytes);
+                write_stdin_command("xclip", &["-i", "-selection", "clipboard"], bytes)
             }
+            ClipboardSnapshot::Unreadable(reason) => Err(format!(
+                "previous clipboard could not be captured before paste ({reason})"
+            )),
         }
     }
 }
@@ -743,7 +783,7 @@ fn restore_clipboard_snapshot(is_wayland: bool, snapshot: &ClipboardSnapshot) {
 #[cfg(target_os = "linux")]
 pub fn inject_text(
     text: &str,
-    app_name: Option<&str>,
+    expected_window: Option<&ActiveWindow>,
     restore_clipboard: bool,
 ) -> Result<(), String> {
     let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
@@ -756,6 +796,13 @@ pub fn inject_text(
     copy_to_clipboard(text)?;
     thread::sleep(Duration::from_millis(20));
 
+    // Re-verify destination focus immediately before triggering the paste shortcut.
+    if let Some(started) = expected_window {
+        let current = active_window();
+        verify_paste_destination(started, &current)?;
+    }
+
+    let app_name = expected_window.and_then(|w| w.app_name.as_deref());
     let terminal = app_name.map(is_terminal_app).unwrap_or(false);
     let pasted = if is_wayland {
         let ydotool_args: &[&str] = if terminal {
@@ -773,6 +820,11 @@ pub fn inject_text(
         if yd_ok {
             true
         } else {
+            // Re-verify focus again right before trying the fallback paste tool.
+            if let Some(started) = expected_window {
+                let current = active_window();
+                verify_paste_destination(started, &current)?;
+            }
             let wtype_args: &[&str] = if terminal {
                 &[
                     "-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl",
@@ -811,7 +863,9 @@ pub fn inject_text(
         thread::sleep(Duration::from_millis(CLIPBOARD_RESTORE_DELAY_MS));
         // Respect newer user clipboard edits made while waiting for the paste to settle.
         if read_current_clipboard_text(is_wayland).as_deref() == Some(text.as_bytes()) {
-            restore_clipboard_snapshot(is_wayland, &prev);
+            if let Err(err) = restore_clipboard_snapshot(is_wayland, &prev) {
+                eprintln!("warning: failed restoring previous clipboard: {err}");
+            }
         }
     }
     Ok(())
@@ -820,7 +874,7 @@ pub fn inject_text(
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn inject_text(
     _text: &str,
-    _app_name: Option<&str>,
+    _expected_window: Option<&ActiveWindow>,
     _restore_clipboard: bool,
 ) -> Result<(), String> {
     Err("text injection is only supported on macOS and Linux".to_string())
@@ -830,17 +884,16 @@ struct ActiveCapture {
     recorder: Recorder,
     started_at: Instant,
     window_handle: thread::JoinHandle<ActiveWindow>,
+    cfg: ClientConfig,
 }
 
 pub struct DictationController {
-    fallback_cfg: ClientConfig,
     capture: Mutex<Option<ActiveCapture>>,
 }
 
 impl DictationController {
-    pub fn new(cfg: ClientConfig) -> Self {
+    pub fn new(_cfg: ClientConfig) -> Self {
         Self {
-            fallback_cfg: cfg,
             capture: Mutex::new(None),
         }
     }
@@ -864,17 +917,19 @@ impl DictationController {
         if guard.is_some() {
             return Ok(());
         }
-        let cfg = self
-            .current_config()
-            .unwrap_or_else(|_| self.fallback_cfg.clone());
+        // Snapshot the current configuration at recording start so mid-recording
+        // config edits cannot redirect an active session's audio or credentials.
+        let cfg = self.current_config()?;
         let recorder = Recorder::start()?;
         let window_handle = thread::spawn(active_window);
+        let sound_cues = cfg.sound_cues;
         *guard = Some(ActiveCapture {
             recorder,
             started_at: Instant::now(),
             window_handle,
+            cfg,
         });
-        play_cue(cfg.sound_cues, true);
+        play_cue(sound_cues, true);
         Ok(())
     }
 
@@ -917,7 +972,7 @@ impl DictationController {
             return Ok(None);
         }
 
-        let cfg = self.current_config()?;
+        let cfg = active.cfg;
         play_cue(cfg.sound_cues, false);
 
         let started_req = Instant::now();
@@ -943,11 +998,7 @@ impl DictationController {
             return Err(reason);
         }
 
-        inject_text(
-            &text,
-            started_window.app_name.as_deref(),
-            cfg.restore_clipboard,
-        )?;
+        inject_text(&text, Some(&started_window), cfg.restore_clipboard)?;
         let stressed_count = resp
             .prosody
             .as_ref()
@@ -1005,71 +1056,87 @@ pub fn send_daemon_command(cmd: &str) -> Result<String, String> {
     send_daemon_command_at(&socket_path(), cmd)
 }
 
+fn handle_socket_client(mut stream: UnixStream, controller: &DictationController) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let mut line = String::new();
+    let read_ok = {
+        let mut reader = BufReader::new((&stream).take(4096));
+        reader.read_line(&mut line).is_ok()
+    };
+    if !read_ok || !line.ends_with('\n') {
+        let _ = writeln!(stream, "ERR invalid or unterminated command");
+        return;
+    }
+    let cmd = line.trim();
+    let reply = match cmd {
+        "start" => match controller.start_recording() {
+            Ok(()) => "OK recording".to_string(),
+            Err(err) => format!("ERR {err}"),
+        },
+        "stop" => match controller.stop_and_dictate() {
+            Ok(Some(text)) => format!("OK {text}"),
+            Ok(None) => "OK idle".to_string(),
+            Err(err) => format!("ERR {err}"),
+        },
+        "toggle" => {
+            if controller.is_recording() {
+                match controller.stop_and_dictate() {
+                    Ok(Some(text)) => format!("OK {text}"),
+                    Ok(None) => "OK idle".to_string(),
+                    Err(err) => format!("ERR {err}"),
+                }
+            } else {
+                match controller.start_recording() {
+                    Ok(()) => "OK recording".to_string(),
+                    Err(err) => format!("ERR {err}"),
+                }
+            }
+        }
+        "cancel" => {
+            controller.cancel_recording();
+            "OK cancelled".to_string()
+        }
+        "status" => {
+            let state = if controller.is_recording() {
+                "recording"
+            } else {
+                "ready"
+            };
+            match controller.current_config() {
+                Ok(cfg) => format!("OK {state} (gateway={})", cfg.gateway_url),
+                Err(err) => format!("OK {state} (config error: {err})"),
+            }
+        }
+        other => format!("ERR unknown command: {other}"),
+    };
+    let _ = writeln!(stream, "{reply}");
+}
+
 fn spawn_socket_server(
     controller: Arc<DictationController>,
 ) -> Result<(thread::JoinHandle<()>, DaemonLock), String> {
     let path = socket_path();
     let (listener, lock) = bind_private_socket(&path)?;
+    let active_clients = Arc::new(AtomicUsize::new(0));
 
     let handle = thread::spawn(move || {
         for incoming in listener.incoming() {
             let Ok(mut stream) = incoming else {
                 continue;
             };
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-            let mut line = String::new();
-            let read_ok = {
-                let mut reader = BufReader::new((&stream).take(4096));
-                reader.read_line(&mut line).is_ok()
-            };
-            if !read_ok || !line.ends_with('\n') {
-                let _ = writeln!(stream, "ERR invalid or unterminated command");
+            let prev = active_clients.fetch_add(1, Ordering::AcqRel);
+            if prev >= MAX_CONCURRENT_SOCKET_CLIENTS {
+                active_clients.fetch_sub(1, Ordering::AcqRel);
+                let _ = writeln!(stream, "ERR daemon busy; too many concurrent commands");
                 continue;
             }
-            let cmd = line.trim();
-            let reply = match cmd {
-                "start" => match controller.start_recording() {
-                    Ok(()) => "OK recording".to_string(),
-                    Err(err) => format!("ERR {err}"),
-                },
-                "stop" => match controller.stop_and_dictate() {
-                    Ok(Some(text)) => format!("OK {text}"),
-                    Ok(None) => "OK idle".to_string(),
-                    Err(err) => format!("ERR {err}"),
-                },
-                "toggle" => {
-                    if controller.is_recording() {
-                        match controller.stop_and_dictate() {
-                            Ok(Some(text)) => format!("OK {text}"),
-                            Ok(None) => "OK idle".to_string(),
-                            Err(err) => format!("ERR {err}"),
-                        }
-                    } else {
-                        match controller.start_recording() {
-                            Ok(()) => "OK recording".to_string(),
-                            Err(err) => format!("ERR {err}"),
-                        }
-                    }
-                }
-                "cancel" => {
-                    controller.cancel_recording();
-                    "OK cancelled".to_string()
-                }
-                "status" => {
-                    let state = if controller.is_recording() {
-                        "recording"
-                    } else {
-                        "ready"
-                    };
-                    match controller.current_config() {
-                        Ok(cfg) => format!("OK {state} (gateway={})", cfg.gateway_url),
-                        Err(err) => format!("OK {state} (config error: {err})"),
-                    }
-                }
-                other => format!("ERR unknown command: {other}"),
-            };
-            let _ = writeln!(stream, "{reply}");
+            let ctrl = Arc::clone(&controller);
+            let counter = Arc::clone(&active_clients);
+            thread::spawn(move || {
+                handle_socket_client(stream, &ctrl);
+                counter.fetch_sub(1, Ordering::AcqRel);
+            });
         }
     });
     Ok((handle, lock))
@@ -1101,17 +1168,24 @@ pub fn run_daemon(cfg: ClientConfig, debug_keys: bool) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 mod macos_native {
-    use std::ffi::c_void;
+    use std::ffi::{c_char, c_void, CStr};
     use std::ptr;
     use std::sync::{mpsc, Arc};
     use std::thread;
 
-    use super::{DictationController, HotkeyEvent, HotkeyStateMachine};
+    use super::{
+        format_macos_window_id, ActiveWindow, DictationController, HotkeyEvent, HotkeyStateMachine,
+    };
 
     const K_CG_HID_EVENT_TAP: u32 = 0;
     const K_CG_SESSION_EVENT_TAP: u32 = 1;
     const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
     const K_CG_EVENT_TAP_OPTION_LISTEN_ONLY: u32 = 1;
+    const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1;
+    const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 16;
+    const K_CG_NULL_WINDOW_ID: u32 = 0;
+    const K_CF_NUMBER_SINT64_TYPE: isize = 4;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 
     const K_CG_EVENT_KEY_DOWN: u32 = 10;
     const K_CG_EVENT_FLAGS_CHANGED: u32 = 12;
@@ -1139,6 +1213,7 @@ mod macos_native {
     extern "C" {
         fn CGPreflightListenEventAccess() -> bool;
         fn CGRequestListenEventAccess() -> bool;
+        fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> *const c_void;
         fn CGEventTapCreate(
             tap: u32,
             place: u32,
@@ -1167,6 +1242,22 @@ mod macos_native {
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
         static kCFRunLoopCommonModes: *const c_void;
+        fn CFArrayGetCount(the_array: *const c_void) -> isize;
+        fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
+        fn CFDictionaryGetValue(the_dict: *const c_void, key: *const c_void) -> *const c_void;
+        fn CFNumberGetValue(number: *const c_void, the_type: isize, value_ptr: *mut c_void)
+            -> bool;
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            c_str: *const c_char,
+            encoding: u32,
+        ) -> *const c_void;
+        fn CFStringGetCString(
+            the_string: *const c_void,
+            buffer: *mut c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> bool;
         fn CFMachPortCreateRunLoopSource(
             allocator: *mut c_void,
             port: *mut c_void,
@@ -1176,6 +1267,125 @@ mod macos_native {
         fn CFRunLoopAddSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
         fn CFRunLoopRun();
         fn CFRelease(cf: *mut c_void);
+    }
+
+    unsafe fn dict_i64(dict: *const c_void, key: *const c_void) -> Option<i64> {
+        let val = CFDictionaryGetValue(dict, key);
+        if val.is_null() {
+            return None;
+        }
+        let mut out: i64 = 0;
+        if CFNumberGetValue(
+            val,
+            K_CF_NUMBER_SINT64_TYPE,
+            (&mut out as *mut i64).cast::<c_void>(),
+        ) {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    unsafe fn dict_string(dict: *const c_void, key: *const c_void) -> Option<String> {
+        let val = CFDictionaryGetValue(dict, key);
+        if val.is_null() {
+            return None;
+        }
+        let mut buf = [0 as c_char; 512];
+        if CFStringGetCString(
+            val,
+            buf.as_mut_ptr(),
+            buf.len() as isize,
+            K_CF_STRING_ENCODING_UTF8,
+        ) {
+            let s = CStr::from_ptr(buf.as_ptr())
+                .to_string_lossy()
+                .trim()
+                .to_string();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Return the frontmost normal (layer 0) macOS window with its unique CGWindowNumber.
+    pub fn frontmost_window() -> ActiveWindow {
+        unsafe {
+            let list = CGWindowListCopyWindowInfo(
+                K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+                K_CG_NULL_WINDOW_ID,
+            );
+            if list.is_null() {
+                return ActiveWindow::default();
+            }
+
+            let k_layer = CFStringCreateWithCString(
+                ptr::null(),
+                b"kCGWindowLayer\0".as_ptr().cast::<c_char>(),
+                K_CF_STRING_ENCODING_UTF8,
+            );
+            let k_number = CFStringCreateWithCString(
+                ptr::null(),
+                b"kCGWindowNumber\0".as_ptr().cast::<c_char>(),
+                K_CF_STRING_ENCODING_UTF8,
+            );
+            let k_pid = CFStringCreateWithCString(
+                ptr::null(),
+                b"kCGWindowOwnerPID\0".as_ptr().cast::<c_char>(),
+                K_CF_STRING_ENCODING_UTF8,
+            );
+            let k_owner = CFStringCreateWithCString(
+                ptr::null(),
+                b"kCGWindowOwnerName\0".as_ptr().cast::<c_char>(),
+                K_CF_STRING_ENCODING_UTF8,
+            );
+
+            let mut result = ActiveWindow::default();
+            if !k_layer.is_null() && !k_number.is_null() && !k_pid.is_null() && !k_owner.is_null() {
+                let self_pid = i64::from(std::process::id());
+                let count = CFArrayGetCount(list);
+                for idx in 0..count {
+                    let dict = CFArrayGetValueAtIndex(list, idx);
+                    if dict.is_null() {
+                        continue;
+                    }
+                    let layer = dict_i64(dict, k_layer).unwrap_or(-1);
+                    if layer != 0 {
+                        continue;
+                    }
+                    let pid = dict_i64(dict, k_pid).unwrap_or(0);
+                    let win_num = dict_i64(dict, k_number).unwrap_or(0);
+                    if pid <= 0 || pid == self_pid || win_num <= 0 {
+                        continue;
+                    }
+                    let app_name = dict_string(dict, k_owner);
+                    result = ActiveWindow {
+                        app_name,
+                        window_id: format_macos_window_id(pid, win_num),
+                    };
+                    break;
+                }
+            }
+
+            if !k_layer.is_null() {
+                CFRelease(k_layer as *mut c_void);
+            }
+            if !k_number.is_null() {
+                CFRelease(k_number as *mut c_void);
+            }
+            if !k_pid.is_null() {
+                CFRelease(k_pid as *mut c_void);
+            }
+            if !k_owner.is_null() {
+                CFRelease(k_owner as *mut c_void);
+            }
+            CFRelease(list as *mut c_void);
+            result
+        }
     }
 
     struct TapContext {
@@ -1248,21 +1458,29 @@ mod macos_native {
         event
     }
 
-    pub fn send_cmd_v() {
+    pub fn send_cmd_v() -> Result<(), String> {
         unsafe {
+            if !AXIsProcessTrusted() {
+                return Err("Accessibility permission is not granted for Untyped.app".to_string());
+            }
             let down = CGEventCreateKeyboardEvent(ptr::null_mut(), K_VK_ANSI_V, true);
-            if !down.is_null() {
-                CGEventSetFlags(down, K_CG_EVENT_FLAG_MASK_COMMAND);
-                CGEventPost(K_CG_HID_EVENT_TAP, down);
-                CFRelease(down);
+            if down.is_null() {
+                return Err("failed creating Cmd+V key-down event".to_string());
             }
             let up = CGEventCreateKeyboardEvent(ptr::null_mut(), K_VK_ANSI_V, false);
-            if !up.is_null() {
-                CGEventSetFlags(up, K_CG_EVENT_FLAG_MASK_COMMAND);
-                CGEventPost(K_CG_HID_EVENT_TAP, up);
-                CFRelease(up);
+            if up.is_null() {
+                CFRelease(down);
+                return Err("failed creating Cmd+V key-up event".to_string());
             }
+            CGEventSetFlags(down, K_CG_EVENT_FLAG_MASK_COMMAND);
+            CGEventPost(K_CG_HID_EVENT_TAP, down);
+            CFRelease(down);
+
+            CGEventSetFlags(up, K_CG_EVENT_FLAG_MASK_COMMAND);
+            CGEventPost(K_CG_HID_EVENT_TAP, up);
+            CFRelease(up);
         }
+        Ok(())
     }
 
     pub fn run_hotkey_loop(
@@ -1512,13 +1730,17 @@ mod tests {
     }
 
     #[test]
-    fn parses_macos_active_window_output() {
-        let parsed = parse_macos_active_window("Slack\n4242\n#general - Workspace\n");
-        assert_eq!(parsed.app_name.as_deref(), Some("Slack"));
+    fn formats_stable_macos_window_ids() {
         assert_eq!(
-            parsed.window_id.as_deref(),
-            Some("macos:4242:#general - Workspace")
+            format_macos_window_id(4242, 9001).as_deref(),
+            Some("macos:4242:9001")
         );
+        assert_ne!(
+            format_macos_window_id(4242, 9001),
+            format_macos_window_id(4242, 9002)
+        );
+        assert_eq!(format_macos_window_id(0, 9001), None);
+        assert_eq!(format_macos_window_id(4242, 0), None);
     }
 
     #[test]
@@ -1539,7 +1761,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn inject_text_preserves_empty_text_binary_and_failed_paste_clipboards() {
+    fn inject_text_preserves_clipboards_and_blocks_late_focus_changes() {
         use std::os::unix::fs::PermissionsExt;
 
         static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -1564,16 +1786,42 @@ mod tests {
 
         let state_str = state_dir.display().to_string();
         write_script(
+            "hyprctl",
+            &format!(
+                r#"#!/bin/sh
+STATE="{state_str}"
+[ -f "$STATE/window_json" ] || exit 1
+cat "$STATE/window_json"
+"#
+            ),
+        );
+        write_script(
+            "xdotool",
+            r#"#!/bin/sh
+echo "999999"
+"#,
+        );
+        write_script(
             "wl-paste",
             &format!(
                 r#"#!/bin/sh
 STATE="{state_str}"
+if [ -f "$STATE/fail_snapshot" ]; then
+  echo "compositor error" >&2
+  exit 1
+fi
 if [ "$1" = "--list-types" ]; then
-  [ -f "$STATE/mime" ] || exit 1
+  if [ ! -f "$STATE/mime" ]; then
+    echo "Nothing is copied" >&2
+    exit 1
+  fi
   cat "$STATE/mime"
   exit 0
 fi
-[ -f "$STATE/data" ] || exit 1
+if [ ! -f "$STATE/data" ]; then
+  echo "Nothing is copied" >&2
+  exit 1
+fi
 cat "$STATE/data"
 "#
             ),
@@ -1593,6 +1841,10 @@ if [ "$1" = "--type" ]; then
 fi
 cat > "$STATE/data"
 printf '%s\n' "$MIME" > "$STATE/mime"
+if [ -f "$STATE/switch_focus_on_copy" ]; then
+  printf '{{"address":"0xBBB","class":"Slack"}}\n' > "$STATE/window_json"
+  rm -f "$STATE/switch_focus_on_copy"
+fi
 "#
             ),
         );
@@ -1601,6 +1853,12 @@ printf '%s\n' "$MIME" > "$STATE/mime"
             &format!(
                 r#"#!/bin/sh
 STATE="{state_str}"
+echo "ydotool" >> "$STATE/paste_calls"
+if [ -f "$STATE/switch_focus_on_ydotool_fail" ]; then
+  printf '{{"address":"0xCCC","class":"Slack"}}\n' > "$STATE/window_json"
+  rm -f "$STATE/switch_focus_on_ydotool_fail"
+  exit 1
+fi
 if [ -f "$STATE/fail_paste" ]; then
   exit 1
 fi
@@ -1617,6 +1875,7 @@ exit 0
             &format!(
                 r#"#!/bin/sh
 STATE="{state_str}"
+echo "wtype" >> "$STATE/paste_calls"
 [ ! -f "$STATE/fail_paste" ]
 "#
             ),
@@ -1624,6 +1883,7 @@ STATE="{state_str}"
 
         let orig_path = std::env::var_os("PATH");
         let orig_wayland = std::env::var_os("WAYLAND_DISPLAY");
+        let orig_hypr = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE");
         let new_path = format!(
             "{}:{}",
             bin_dir.display(),
@@ -1634,16 +1894,21 @@ STATE="{state_str}"
         );
         std::env::set_var("PATH", &new_path);
         std::env::set_var("WAYLAND_DISPLAY", "wayland-test");
+        std::env::set_var("HYPRLAND_INSTANCE_SIGNATURE", "test-sig");
+
+        let win_a_json = r#"{"address":"0xAAA","class":"Notes"}"#;
+        fs::write(state_dir.join("window_json"), win_a_json).expect("write win_a");
+        let win_a = parse_hyprctl_active_window(win_a_json);
 
         // 1. Empty clipboard must be cleared after paste (no lingering dictated text).
-        inject_text("secret dictation", Some("Notes"), true).expect("empty clipboard paste");
+        inject_text("secret dictation", Some(&win_a), true).expect("empty clipboard paste");
         assert!(!state_dir.join("data").exists());
 
         // 2. Binary PNG clipboard must be restored with its MIME type.
         let png_bytes = b"\x89PNG\r\n\x1a\nfake-image-bytes";
         fs::write(state_dir.join("data"), png_bytes).expect("write png");
         fs::write(state_dir.join("mime"), "image/png\n").expect("write mime");
-        inject_text("hello world", Some("Notes"), true).expect("binary clipboard paste");
+        inject_text("hello world", Some(&win_a), true).expect("binary clipboard paste");
         assert_eq!(
             fs::read(state_dir.join("data")).expect("png data"),
             png_bytes
@@ -1659,7 +1924,7 @@ STATE="{state_str}"
         fs::write(state_dir.join("data"), b"old clipboard").expect("old clip");
         fs::write(state_dir.join("mime"), "text/plain;charset=utf-8\n").expect("mime");
         fs::write(state_dir.join("user_copy_during_paste"), b"1").expect("flag");
-        inject_text("dictated text", Some("Notes"), true).expect("user copy paste");
+        inject_text("dictated text", Some(&win_a), true).expect("user copy paste");
         assert_eq!(
             fs::read_to_string(state_dir.join("data")).expect("kept user copy"),
             "user-new-copy"
@@ -1670,13 +1935,55 @@ STATE="{state_str}"
         fs::write(state_dir.join("data"), b"previous text").expect("prev text");
         fs::write(state_dir.join("mime"), "text/plain;charset=utf-8\n").expect("mime");
         fs::write(state_dir.join("fail_paste"), b"1").expect("fail flag");
-        let err = inject_text("recoverable transcript", Some("Notes"), true)
+        let err = inject_text("recoverable transcript", Some(&win_a), true)
             .expect_err("failed paste must return error");
         assert!(err.contains("copied transcript to clipboard"));
         assert_eq!(
             fs::read_to_string(state_dir.join("data")).expect("transcript preserved"),
             "recoverable transcript"
         );
+        let _ = fs::remove_file(state_dir.join("fail_paste"));
+
+        // 5. Focus change during clipboard write must block paste completely.
+        let _ = fs::remove_file(state_dir.join("paste_calls"));
+        fs::write(state_dir.join("window_json"), win_a_json).expect("reset win_a");
+        fs::write(state_dir.join("switch_focus_on_copy"), b"1").expect("switch flag");
+        let err = inject_text("private message", Some(&win_a), true)
+            .expect_err("late focus change must abort paste");
+        assert!(err.contains("active window changed"));
+        assert!(!state_dir.join("paste_calls").exists());
+        assert_eq!(
+            fs::read_to_string(state_dir.join("data")).expect("transcript kept on clipboard"),
+            "private message"
+        );
+
+        // 6. Focus change between failed ydotool and fallback wtype must abort wtype.
+        let _ = fs::remove_file(state_dir.join("paste_calls"));
+        fs::write(state_dir.join("window_json"), win_a_json).expect("reset win_a");
+        fs::write(state_dir.join("switch_focus_on_ydotool_fail"), b"1").expect("switch fallback");
+        let err = inject_text("fallback guard", Some(&win_a), true)
+            .expect_err("focus change before fallback paste must abort");
+        assert!(err.contains("active window changed"));
+        assert_eq!(
+            fs::read_to_string(state_dir.join("paste_calls"))
+                .expect("only ydotool attempted")
+                .trim(),
+            "ydotool"
+        );
+
+        // 7. Failed clipboard snapshot must NOT be treated as empty (must not clear).
+        fs::write(state_dir.join("window_json"), win_a_json).expect("reset win_a");
+        fs::write(state_dir.join("fail_snapshot"), b"1").expect("fail snapshot");
+        assert!(matches!(
+            snapshot_clipboard(true),
+            ClipboardSnapshot::Unreadable(_)
+        ));
+        let _ = fs::remove_file(state_dir.join("fail_snapshot"));
+
+        // 8. Wayland must NOT fall back to X11 xdotool when compositor tools fail.
+        std::env::remove_var("HYPRLAND_INSTANCE_SIGNATURE");
+        let wayland_unknown = active_window();
+        assert_eq!(wayland_unknown.window_id, None);
 
         match orig_path {
             Some(p) => std::env::set_var("PATH", p),
@@ -1685,6 +1992,10 @@ STATE="{state_str}"
         match orig_wayland {
             Some(w) => std::env::set_var("WAYLAND_DISPLAY", w),
             None => std::env::remove_var("WAYLAND_DISPLAY"),
+        }
+        match orig_hypr {
+            Some(h) => std::env::set_var("HYPRLAND_INSTANCE_SIGNATURE", h),
+            None => std::env::remove_var("HYPRLAND_INSTANCE_SIGNATURE"),
         }
         let _ = fs::remove_dir_all(&root);
     }

@@ -153,7 +153,21 @@ pub fn check_gateway_health(cfg: &ClientConfig) -> GatewayHealth {
     );
     match agent.get(&url).call() {
         Ok(mut resp) => match resp.body_mut().read_to_string() {
-            Ok(_) => GatewayHealth::Ready,
+            Ok(body) => match serde_json::from_str::<serde_json::Value>(&body) {
+                Ok(val) if val.get("status").and_then(|v| v.as_str()) == Some("ready") => {
+                    GatewayHealth::Ready
+                }
+                Ok(val) => {
+                    let status = val
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown");
+                    GatewayHealth::NotReady(format!("unexpected readiness status '{status}'"))
+                }
+                Err(_) => {
+                    GatewayHealth::NotReady("invalid non-JSON readiness response".to_string())
+                }
+            },
             Err(err) => GatewayHealth::NotReady(format!("invalid readiness response: {err}")),
         },
         Err(ureq::Error::StatusCode(503)) => {
@@ -286,10 +300,28 @@ mod tests {
         };
 
         let ready_cfg = ClientConfig {
-            gateway_url: spawn_once("200 OK", r#"{"status":"ready"}"#),
+            gateway_url: spawn_once("200 OK", r#"{"status":"ready","whisper":"ready"}"#),
             ..Default::default()
         };
         assert_eq!(check_gateway_health(&ready_cfg), GatewayHealth::Ready);
+
+        let html_200_cfg = ClientConfig {
+            gateway_url: spawn_once("200 OK", "<html>not a gateway</html>"),
+            ..Default::default()
+        };
+        assert!(matches!(
+            check_gateway_health(&html_200_cfg),
+            GatewayHealth::NotReady(msg) if msg.contains("non-JSON")
+        ));
+
+        let wrong_status_cfg = ClientConfig {
+            gateway_url: spawn_once("200 OK", r#"{"status":"not_ready"}"#),
+            ..Default::default()
+        };
+        assert!(matches!(
+            check_gateway_health(&wrong_status_cfg),
+            GatewayHealth::NotReady(msg) if msg.contains("not_ready")
+        ));
 
         let not_ready_cfg = ClientConfig {
             gateway_url: spawn_once("503 Service Unavailable", r#"{"status":"not_ready"}"#),

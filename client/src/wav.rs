@@ -230,6 +230,7 @@ pub fn validate_wav_upload(bytes: &[u8], max_bytes: usize) -> Result<(), String>
         pos += 8;
         if chunk_id == b"fmt " {
             if chunk_size >= 16 && pos + 16 <= bytes.len() {
+                let audio_format = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
                 let channels = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]);
                 let sample_rate = u32::from_le_bytes([
                     bytes[pos + 4],
@@ -238,14 +239,37 @@ pub fn validate_wav_upload(bytes: &[u8], max_bytes: usize) -> Result<(), String>
                     bytes[pos + 7],
                 ]);
                 let bits_per_sample = u16::from_le_bytes([bytes[pos + 14], bytes[pos + 15]]);
-                has_valid_fmt = channels > 0 && sample_rate > 0 && bits_per_sample > 0;
+                if audio_format != 1 {
+                    return Err(format!(
+                        "unsupported WAV audio format ({audio_format}); expected uncompressed PCM (1)"
+                    ));
+                }
+                if channels == 0 || channels > 2 {
+                    return Err(format!(
+                        "unsupported WAV channel count ({channels}); expected mono (1) or stereo (2)"
+                    ));
+                }
+                if !matches!(bits_per_sample, 8 | 16 | 24 | 32) {
+                    return Err(format!(
+                        "unsupported WAV bit depth ({bits_per_sample}-bit PCM)"
+                    ));
+                }
+                if sample_rate == 0 {
+                    return Err("invalid WAV sample rate (0 Hz)".to_string());
+                }
+                has_valid_fmt = true;
             }
         } else if chunk_id == b"data" {
             let available = bytes.len().saturating_sub(pos);
+            if chunk_size != u32::MAX as usize && available < chunk_size {
+                return Err(format!(
+                    "truncated WAV file: header declares {chunk_size} audio bytes, found {available}"
+                ));
+            }
             let declared = if chunk_size == u32::MAX as usize {
                 available
             } else {
-                chunk_size.min(available)
+                chunk_size
             };
             data_len = data_len.saturating_add(declared);
         }
@@ -357,5 +381,17 @@ mod tests {
 
         let err = validate_wav_upload(&valid, valid.len() - 1).expect_err("oversized must fail");
         assert!(err.contains("too large"));
+
+        let mut truncated = valid.clone();
+        truncated.pop();
+        let err = validate_wav_upload(&truncated, MAX_AUDIO_UPLOAD_BYTES)
+            .expect_err("truncated must fail");
+        assert!(err.contains("truncated"));
+
+        let mut non_pcm = valid.clone();
+        non_pcm[20..22].copy_from_slice(&3_u16.to_le_bytes()); // IEEE float instead of PCM
+        let err =
+            validate_wav_upload(&non_pcm, MAX_AUDIO_UPLOAD_BYTES).expect_err("non-pcm must fail");
+        assert!(err.contains("uncompressed PCM"));
     }
 }

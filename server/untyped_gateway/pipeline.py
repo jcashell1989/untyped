@@ -435,7 +435,15 @@ def _whisper_health_url(whisper_url: str) -> str | None:
     parsed = urlsplit(whisper_url.strip())
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         return None
-    return urlunsplit((parsed.scheme, parsed.netloc, "/health", "", ""))
+    path = parsed.path.rstrip("/")
+    if path.endswith("/inference"):
+        prefix = path[: -len("/inference")]
+    elif path.endswith("/health"):
+        prefix = path[: -len("/health")]
+    else:
+        prefix = path
+    health_path = f"{prefix}/health" if prefix else "/health"
+    return urlunsplit((parsed.scheme, parsed.netloc, health_path, "", ""))
 
 
 class DictationPipeline:
@@ -453,7 +461,7 @@ class DictationPipeline:
             await self.client.aclose()
 
     async def check_whisper_ready(self, timeout_seconds: float = 2.0) -> bool:
-        """Probe whisper.cpp readiness without leaking upstream details to callers."""
+        """Probe whisper.cpp /health and fail closed unless it explicitly reports ok."""
         health_url = _whisper_health_url(self.settings.whisper_url)
         if health_url is None:
             return False
@@ -465,20 +473,13 @@ class DictationPipeline:
             )
         except httpx.HTTPError:
             return False
-        if response.status_code == 200:
-            return True
-        if response.status_code in {404, 405}:
-            # Fallback for non-whisper.cpp inference endpoints without /health.
-            try:
-                fallback = await self.client.options(
-                    self.settings.whisper_url,
-                    timeout=timeout_seconds,
-                    follow_redirects=False,
-                )
-            except httpx.HTTPError:
-                return False
-            return fallback.status_code < 500
-        return False
+        if response.status_code != 200:
+            return False
+        try:
+            payload = response.json()
+        except ValueError:
+            return False
+        return isinstance(payload, dict) and payload.get("status") == "ok"
 
     def correct(self, text: str) -> str:
         result = " ".join(text.split())
