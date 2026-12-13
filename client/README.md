@@ -5,9 +5,9 @@ Ultra-lightweight native push-to-talk dictation client written in Rust for **mac
 ## Highlights
 
 - **Single tiny native binary, zero Electron/WebView runtime:** pure-Rust HTTP (`ureq` + `rustls`), native OS keyring storage (`keyring`), and pure-Rust 16 kHz mono WAV resampling & encoding.
-- **OIDC PKCE authentication:** works with any OIDC provider supporting public PKCE (`S256`) clients (Authelia, Authentik, Keycloak, Pocket ID, etc.) with a loopback callback (`http://127.0.0.1:42137/callback`).
-- **Zero-latency active-app detection:** detects the focused window while you speak so the gateway picks the right style (`chat`, `email`, `notes`, `code`) and pastes cleanly (`Ctrl+Shift+V` in terminals on Linux, `Cmd+V` on macOS).
-- **Prosody-aware dictation:** sends `emphasis=true`, `app_name`, and optional custom `preserve_terms` to `/v1/dictate`, preserving subtle `*word*` emphasis and rising `?` intonation when the server's prosody & cleanup sidecars are enabled.
+- **OIDC PKCE authentication:** works with OIDC providers supporting public PKCE (`S256`) clients that issue JWT access tokens (RS256/ES256) with a loopback callback (`http://127.0.0.1:42137/callback`).
+- **Active-window detection & wrong-window protection:** detects the focused window when recording starts and re-verifies it before pasting (`Ctrl+Shift+V` in terminals on Linux, `Cmd+V` on macOS). If focus moves to another window or cannot be confirmed, Untyped skips auto-paste and leaves the transcript on your clipboard so you can paste it safely without re-recording.
+- **Live config reload & single-daemon lock:** only one daemon owns the desktop session control socket at a time, and gateway/auth/style/vocabulary updates take effect on the next push-to-talk session without restarting the daemon (only `macos_hotkey` requires a restart).
 
 ## Quickstart (macOS)
 
@@ -17,31 +17,33 @@ Requires Xcode Command Line Tools and Rust (`rustup`), or use the Nix `darwinMod
 cd client
 
 # 1. Build and install /Applications/Untyped.app (ad-hoc signed, LSUIElement=true)
-./scripts/build-macos-app.sh --install-launch-agent
+./scripts/build-macos-app.sh
 
 # Optional: symlink CLI onto PATH
 sudo ln -sf /Applications/Untyped.app/Contents/MacOS/untyped /usr/local/bin/untyped
 
-# 2. Point Untyped at your gateway and OIDC issuer
+# 2. Configure your gateway and OIDC issuer, then sign in (stores tokens in macOS Keychain)
 untyped config set-gateway https://dictate.example.com
 untyped config set-auth https://auth.example.com untyped-client untyped-api
-
-# 3. Sign in once (stores tokens in macOS Keychain)
 untyped login
 
-# 4. Verify gateway and daemon status
+# 3. Install and start the LaunchAgent background daemon
+./scripts/build-macos-app.sh --install-launch-agent
+
+# 4. Verify gateway, auth, and daemon status
 untyped status
 ```
 
 Grant permissions in **System Settings → Privacy & Security** on first use:
 - **Microphone** (for `Untyped.app`)
 - **Accessibility** and **Input Monitoring** (for push-to-talk `CGEventTap` + `Cmd+V` paste)
+- **Automation → System Events** (for active-window detection and wrong-window paste protection)
 
 ### Push-to-talk behavior on macOS
 
 - Default hotkey: **hold `Right Option`** (`right_option`) to record, release to transcribe and paste into the focused app.
 - Pressing any other key while holding `Right Option` cancels dictation cleanly so normal Option shortcuts still work.
-- Switch hotkey anytime (restart daemon after changing):
+- Switch hotkey anytime (restart daemon after changing `macos_hotkey`):
 
 ```sh
 untyped config set-hotkey right_command   # or right_option, left_option, fn
@@ -49,7 +51,7 @@ untyped config set-hotkey right_command   # or right_option, left_option, fn
 
 ## Quickstart (Linux — Hyprland / KDE Wayland)
 
-Runtime tools expected on PATH: `pw-record` / `pw-play` (PipeWire), `wl-copy` / `wl-paste` (`wl-clipboard`), `wtype` (or `ydotool`), and `hyprctl` / `kdotool` (optional, for per-app style detection and terminal `Ctrl+Shift+V` paste).
+Runtime tools expected on PATH: `pw-record` / `pw-play` (PipeWire), `wl-copy` / `wl-paste` (`wl-clipboard`), `wtype` (or `ydotool`), and `hyprctl` (Hyprland) or `kdotool` (KDE — strongly recommended for both per-app style detection and wrong-window paste protection).
 
 On NixOS / Home Manager, use `homeModules.default` from the root `flake.nix`. For manual Linux installation:
 
@@ -69,6 +71,9 @@ untyped login
 install -Dm644 systemd/untyped.service ~/.config/systemd/user/untyped.service
 systemctl --user daemon-reload
 systemctl --user enable --now untyped.service
+
+# 4. Verify gateway, auth, and daemon status
+untyped status
 ```
 
 Bind hotkeys in Hyprland (`.conf` syntax):
@@ -83,14 +88,34 @@ Or in KDE Global Shortcuts (**System Settings → Keyboard → Shortcuts → Add
 - Toggle mode: `~/.local/bin/untyped toggle`
 - Hold-to-talk (via keyd/evremap): `untyped start` on press, `untyped stop` on release.
 
+> **Privacy note on shortcut logs:** `untyped stop` and `untyped toggle` print the dictated transcript to stdout (so shell scripts can capture it). Avoid redirecting shortcut stdout to persistent log files if you do not want transcripts logged.
+
+## Verify Your First Paste
+
+1. **Check status:** run `untyped status`. Confirm `gateway` shows `[ready]` (not `not ready` or `unreachable`), `auth` shows `signed in`, and `daemon` shows `ready (gateway=...)` matching your configured gateway.
+2. **Isolate server transcription from mic/paste:** test with a spoken 16 kHz mono WAV file:
+   ```sh
+   untyped dictate /path/to/sentence.wav --show-raw
+   ```
+   (`untyped dictate` validates locally that the file is a non-empty RIFF/WAVE file under 25 MiB before uploading.)
+3. **Test live push-to-talk:** open a plain text editor, keep focus in that window, hold your push-to-talk key (or trigger `untyped toggle`), speak a short sentence, and release. The cleaned text should paste into the editor and your previous clipboard should be restored (or cleared if it was empty).
+
+### Troubleshooting First Run
+
+- **`gateway ... [not ready (online, transcription service unavailable)]`:** the gateway is reachable, but its upstream `whisper-server` is stopped or still loading its model.
+- **`skipping upload: captured audio is silent` (in daemon stderr/logs):** check the active microphone, hardware mute, or macOS Microphone TCC permission.
+- **`active window changed during dictation` or `could not confirm destination window`:** Untyped refused to paste into an uncertain/changed window and left your transcript on the clipboard so you can press `Cmd+V` / `Ctrl+V` manually. On KDE Wayland, install `kdotool`; on macOS, ensure `Untyped.app` is allowed to control System Events.
+- **`copied transcript to clipboard, but paste tool failed`:** `ydotool`/`wtype` (Wayland) or `xdotool` (X11) failed; your transcript remains on the clipboard for manual paste.
+
 ## Useful CLI Commands
 
 ```sh
 untyped status
 untyped dictate sample.wav --show-raw
 untyped config show
-untyped config set-style auto            # auto, chat, email, notes, code, raw
+untyped config set-style auto            # auto, general, chat, email, notes, code, raw
 untyped config set-terms "Kubernetes,PostgreSQL,WireGuard"
 untyped config set-emphasis true
+untyped cancel                           # abort an active recording without uploading
 untyped logout
 ```
