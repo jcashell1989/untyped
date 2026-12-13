@@ -80,7 +80,7 @@ curl -fsS -X POST http://127.0.0.1:8000/v1/dictate \
 
 ## Production Deployment & OIDC Authentication
 
-For real desktop use, run `untyped_gateway` with `APP_ENV=production` behind TLS termination (or a private WireGuard/Tailscale overlay). The Untyped client refuses non-loopback `http://` endpoints.
+For real desktop use, run `untyped_gateway` with `APP_ENV=production` behind TLS termination (or a private WireGuard/Tailscale overlay). The Untyped client refuses non-loopback `http://` endpoints. If your reverse proxy puts browser forward-auth (such as Authelia/Authentik middleware) in front of the hostname, exempt `/healthz`, `/readyz`, and `/v1/dictate` (which enforces OIDC Bearer JWT verification directly) so `untyped status` and the desktop client are not redirected to an HTML login page.
 
 ### OIDC Provider Requirements
 

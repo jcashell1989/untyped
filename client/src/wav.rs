@@ -120,6 +120,7 @@ pub fn encode_pcm16_samples_as_wav(samples: &[i16], sample_rate: u32) -> Vec<u8>
 
 /// Normalize either raw 16 kHz mono PCM16 bytes or a streaming WAV byte stream into a
 /// well-formed WAV buffer with exact RIFF/data lengths.
+#[cfg(any(target_os = "linux", test))]
 pub fn normalize_pcm16_or_wav(bytes: &[u8], sample_rate: u32) -> Vec<u8> {
     if bytes.len() >= 44 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
         let mut pos = 12;

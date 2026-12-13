@@ -17,9 +17,11 @@ use crate::wav;
 
 const MIN_RECORDING_MS: u128 = 250;
 const RELEASE_TAIL_MS: u64 = 150;
-/// Fallback settle delay when clipboard helper does not block for paste delivery (e.g. macOS or non-blocking shim).
+/// Settle delay before restoring the previous clipboard after paste on Wayland/macOS
+/// (and non-blocking X11 shims).
 const FALLBACK_CLIPBOARD_RESTORE_DELAY_MS: u64 = 1500;
-/// Maximum time to wait for `wl-copy --foreground --paste-once` / `xclip -loops 1` to serve the paste.
+/// Maximum time to wait for X11 `xclip -loops 1` to serve the paste.
+#[cfg(target_os = "linux")]
 const PASTE_DELIVERY_WAIT_TIMEOUT_MS: u64 = 10_000;
 const DAEMON_CONTROL_TIMEOUT_SECS: u64 = 10;
 const DAEMON_DICTATE_TIMEOUT_SECS: u64 = 150;
@@ -225,6 +227,7 @@ fn bind_private_socket(path: &Path) -> Result<(UnixListener, DaemonLock), String
     Ok((listener, lock))
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub fn is_terminal_app(app_name: &str) -> bool {
     let lower = app_name.trim().to_ascii_lowercase();
     if matches!(lower.as_str(), "st" | "st-256color") {
@@ -519,6 +522,7 @@ pub fn play_cue(enabled: bool, start: bool) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn write_stdin_command(program: &str, args: &[&str], data: &[u8]) -> Result<(), String> {
     let mut child = Command::new(program)
         .args(args)
@@ -541,6 +545,7 @@ fn write_stdin_command(program: &str, args: &[&str], data: &[u8]) -> Result<(), 
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ClipboardSnapshot {
     Empty,
@@ -595,10 +600,18 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
+fn copy_wayland_text(text: &str, sensitive: bool) -> Result<(), String> {
+    if sensitive && write_stdin_command("wl-copy", &["--sensitive"], text.as_bytes()).is_ok() {
+        return Ok(());
+    }
+    write_stdin_command("wl-copy", &[], text.as_bytes())
+}
+
+#[cfg(target_os = "linux")]
 fn copy_to_clipboard(text: &str) -> Result<(), String> {
     let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
     if is_wayland {
-        write_stdin_command("wl-copy", &[], text.as_bytes())
+        copy_wayland_text(text, true)
     } else {
         write_stdin_command("xclip", &["-i", "-selection", "clipboard"], text.as_bytes())
     }
@@ -811,12 +824,9 @@ fn restore_clipboard_snapshot(
 }
 
 #[cfg(target_os = "linux")]
-fn spawn_paste_once_clipboard(is_wayland: bool, text: &str) -> Result<std::process::Child, String> {
-    let (program, args): (&str, &[&str]) = if is_wayland {
-        ("wl-copy", &["--foreground", "--paste-once"])
-    } else {
-        ("xclip", &["-i", "-selection", "clipboard", "-loops", "1"])
-    };
+fn spawn_x11_paste_once_clipboard(text: &str) -> Result<std::process::Child, String> {
+    let program = "xclip";
+    let args = &["-i", "-selection", "clipboard", "-loops", "1"];
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::piped())
@@ -874,11 +884,13 @@ fn inject_text_with_timeouts(
         None
     };
 
-    // When restoring the clipboard, prefer event-driven single-paste delivery
-    // (`wl-copy --foreground --paste-once` / `xclip -loops 1`) so slow targets
-    // finish reading the transcript before the previous clipboard is restored.
-    let mut paste_once_child = if restore_clipboard {
-        Some(spawn_paste_once_clipboard(is_wayland, text)?)
+    // On Wayland, clipboard managers such as `wl-paste --watch cliphist store` consume
+    // `wl-copy --paste-once` offers within ~175 ms, dropping the selection before slower
+    // target apps finish pasting. Prefer persistent `wl-copy --sensitive` (which also keeps
+    // dictated text out of clipboard history in wl-clipboard >= 2.3 / cliphist / Klipper)
+    // and restore after a settle delay. On X11, use `xclip -loops 1` when restoring.
+    let mut paste_once_child = if restore_clipboard && !is_wayland {
+        Some(spawn_x11_paste_once_clipboard(text)?)
     } else {
         copy_to_clipboard(text)?;
         None
@@ -1682,14 +1694,11 @@ mod macos_native {
     }
 
     unsafe fn with_autorelease_pool<T>(f: impl FnOnce() -> T) -> T {
-        let pool_cls = objc_getClass(b"NSAutoreleasePool\0".as_ptr().cast::<c_char>());
+        let pool_cls = objc_getClass(c"NSAutoreleasePool".as_ptr());
         let pool = if !pool_cls.is_null() {
-            let alloc = msg_ptr_0(
-                pool_cls,
-                sel_registerName(b"alloc\0".as_ptr().cast::<c_char>()),
-            );
+            let alloc = msg_ptr_0(pool_cls, sel_registerName(c"alloc".as_ptr()));
             if !alloc.is_null() {
-                msg_ptr_0(alloc, sel_registerName(b"init\0".as_ptr().cast::<c_char>()))
+                msg_ptr_0(alloc, sel_registerName(c"init".as_ptr()))
             } else {
                 ptr::null_mut()
             }
@@ -1698,33 +1707,30 @@ mod macos_native {
         };
         let out = f();
         if !pool.is_null() {
-            msg_void_0(pool, sel_registerName(b"drain\0".as_ptr().cast::<c_char>()));
+            msg_void_0(pool, sel_registerName(c"drain".as_ptr()));
         }
         out
     }
 
     unsafe fn general_pasteboard() -> *mut c_void {
-        let cls = objc_getClass(b"NSPasteboard\0".as_ptr().cast::<c_char>());
+        let cls = objc_getClass(c"NSPasteboard".as_ptr());
         if cls.is_null() {
             return ptr::null_mut();
         }
-        msg_ptr_0(
-            cls,
-            sel_registerName(b"generalPasteboard\0".as_ptr().cast::<c_char>()),
-        )
+        msg_ptr_0(cls, sel_registerName(c"generalPasteboard".as_ptr()))
     }
 
     unsafe fn ns_string_from_rust(s: &str) -> *mut c_void {
         let Ok(cstr) = CString::new(s) else {
             return ptr::null_mut();
         };
-        let cls = objc_getClass(b"NSString\0".as_ptr().cast::<c_char>());
+        let cls = objc_getClass(c"NSString".as_ptr());
         if cls.is_null() {
             return ptr::null_mut();
         }
         msg_ptr_cstr(
             cls,
-            sel_registerName(b"stringWithUTF8String:\0".as_ptr().cast::<c_char>()),
+            sel_registerName(c"stringWithUTF8String:".as_ptr()),
             cstr.as_ptr(),
         )
     }
@@ -1736,10 +1742,7 @@ mod macos_native {
                 if pb.is_null() {
                     return None;
                 }
-                Some(msg_isize_0(
-                    pb,
-                    sel_registerName(b"changeCount\0".as_ptr().cast::<c_char>()),
-                ))
+                Some(msg_isize_0(pb, sel_registerName(c"changeCount".as_ptr())))
             })
         }
     }
@@ -1754,20 +1757,17 @@ mod macos_native {
                         "NSPasteboard.generalPasteboard unavailable".to_string(),
                     );
                 }
-                let items = msg_ptr_0(
-                    pb,
-                    sel_registerName(b"pasteboardItems\0".as_ptr().cast::<c_char>()),
-                );
+                let items = msg_ptr_0(pb, sel_registerName(c"pasteboardItems".as_ptr()));
                 if items.is_null() {
                     return PasteboardSnapshot::Empty;
                 }
-                let sel_count = sel_registerName(b"count\0".as_ptr().cast::<c_char>());
-                let sel_obj_at = sel_registerName(b"objectAtIndex:\0".as_ptr().cast::<c_char>());
-                let sel_types = sel_registerName(b"types\0".as_ptr().cast::<c_char>());
-                let sel_data_for = sel_registerName(b"dataForType:\0".as_ptr().cast::<c_char>());
-                let sel_utf8 = sel_registerName(b"UTF8String\0".as_ptr().cast::<c_char>());
-                let sel_len = sel_registerName(b"length\0".as_ptr().cast::<c_char>());
-                let sel_bytes = sel_registerName(b"bytes\0".as_ptr().cast::<c_char>());
+                let sel_count = sel_registerName(c"count".as_ptr());
+                let sel_obj_at = sel_registerName(c"objectAtIndex:".as_ptr());
+                let sel_types = sel_registerName(c"types".as_ptr());
+                let sel_data_for = sel_registerName(c"dataForType:".as_ptr());
+                let sel_utf8 = sel_registerName(c"UTF8String".as_ptr());
+                let sel_len = sel_registerName(c"length".as_ptr());
+                let sel_bytes = sel_registerName(c"bytes".as_ptr());
 
                 let item_count = msg_usize_0(items, sel_count);
                 if item_count == 0 {
@@ -1842,10 +1842,7 @@ mod macos_native {
                 if pb.is_null() {
                     return Err("NSPasteboard.generalPasteboard unavailable".to_string());
                 }
-                let _ = msg_isize_0(
-                    pb,
-                    sel_registerName(b"clearContents\0".as_ptr().cast::<c_char>()),
-                );
+                let _ = msg_isize_0(pb, sel_registerName(c"clearContents".as_ptr()));
                 let ns_text = ns_string_from_rust(text);
                 let ns_uti = ns_string_from_rust("public.utf8-plain-text");
                 if ns_text.is_null() || ns_uti.is_null() {
@@ -1853,17 +1850,14 @@ mod macos_native {
                 }
                 let ok = msg_bool_ptr_ptr(
                     pb,
-                    sel_registerName(b"setString:forType:\0".as_ptr().cast::<c_char>()),
+                    sel_registerName(c"setString:forType:".as_ptr()),
                     ns_text,
                     ns_uti,
                 );
                 if !ok {
                     return Err("NSPasteboard.setString:forType: failed".to_string());
                 }
-                Ok(msg_isize_0(
-                    pb,
-                    sel_registerName(b"changeCount\0".as_ptr().cast::<c_char>()),
-                ))
+                Ok(msg_isize_0(pb, sel_registerName(c"changeCount".as_ptr())))
             })
         }
     }
@@ -1877,20 +1871,16 @@ mod macos_native {
                 }
                 match snapshot {
                     PasteboardSnapshot::Empty => {
-                        let _ = msg_isize_0(
-                            pb,
-                            sel_registerName(b"clearContents\0".as_ptr().cast::<c_char>()),
-                        );
+                        let _ = msg_isize_0(pb, sel_registerName(c"clearContents".as_ptr()));
                         Ok(())
                     }
                     PasteboardSnapshot::Unreadable(reason) => Err(format!(
                         "previous clipboard could not be captured before paste ({reason})"
                     )),
                     PasteboardSnapshot::Items(saved_items) => {
-                        let arr_cls = objc_getClass(b"NSMutableArray\0".as_ptr().cast::<c_char>());
-                        let item_cls =
-                            objc_getClass(b"NSPasteboardItem\0".as_ptr().cast::<c_char>());
-                        let data_cls = objc_getClass(b"NSData\0".as_ptr().cast::<c_char>());
+                        let arr_cls = objc_getClass(c"NSMutableArray".as_ptr());
+                        let item_cls = objc_getClass(c"NSPasteboardItem".as_ptr());
+                        let data_cls = objc_getClass(c"NSData".as_ptr());
                         if arr_cls.is_null() || item_cls.is_null() || data_cls.is_null() {
                             return Err(
                                 "AppKit/Foundation pasteboard classes unavailable".to_string()
@@ -1898,23 +1888,19 @@ mod macos_native {
                         }
                         let ns_arr = msg_ptr_usize(
                             arr_cls,
-                            sel_registerName(b"arrayWithCapacity:\0".as_ptr().cast::<c_char>()),
+                            sel_registerName(c"arrayWithCapacity:".as_ptr()),
                             saved_items.len(),
                         );
                         if ns_arr.is_null() {
                             return Err("failed allocating NSMutableArray for pasteboard restore"
                                 .to_string());
                         }
-                        let sel_alloc = sel_registerName(b"alloc\0".as_ptr().cast::<c_char>());
-                        let sel_init = sel_registerName(b"init\0".as_ptr().cast::<c_char>());
-                        let sel_autorelease =
-                            sel_registerName(b"autorelease\0".as_ptr().cast::<c_char>());
-                        let sel_data_bytes =
-                            sel_registerName(b"dataWithBytes:length:\0".as_ptr().cast::<c_char>());
-                        let sel_set_data =
-                            sel_registerName(b"setData:forType:\0".as_ptr().cast::<c_char>());
-                        let sel_add_obj =
-                            sel_registerName(b"addObject:\0".as_ptr().cast::<c_char>());
+                        let sel_alloc = sel_registerName(c"alloc".as_ptr());
+                        let sel_init = sel_registerName(c"init".as_ptr());
+                        let sel_autorelease = sel_registerName(c"autorelease".as_ptr());
+                        let sel_data_bytes = sel_registerName(c"dataWithBytes:length:".as_ptr());
+                        let sel_set_data = sel_registerName(c"setData:forType:".as_ptr());
+                        let sel_add_obj = sel_registerName(c"addObject:".as_ptr());
 
                         for reps in saved_items {
                             let raw_item = msg_ptr_0(item_cls, sel_alloc);
@@ -1958,15 +1944,9 @@ mod macos_native {
                             }
                             msg_void_ptr(ns_arr, sel_add_obj, item);
                         }
-                        let _ = msg_isize_0(
-                            pb,
-                            sel_registerName(b"clearContents\0".as_ptr().cast::<c_char>()),
-                        );
-                        let ok = msg_bool_ptr(
-                            pb,
-                            sel_registerName(b"writeObjects:\0".as_ptr().cast::<c_char>()),
-                            ns_arr,
-                        );
+                        let _ = msg_isize_0(pb, sel_registerName(c"clearContents".as_ptr()));
+                        let ok =
+                            msg_bool_ptr(pb, sel_registerName(c"writeObjects:".as_ptr()), ns_arr);
                         if !ok {
                             return Err("NSPasteboard.writeObjects: failed".to_string());
                         }
@@ -2424,29 +2404,63 @@ if [ "$1" = "--clear" ]; then
   rm -f "$STATE/data" "$STATE/mime"
   exit 0
 fi
-BLOCKING=0
 MIME="text/plain;charset=utf-8"
+SENSITIVE=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    --foreground|--paste-once) BLOCKING=1 ;;
+    --sensitive) SENSITIVE=1 ;;
     --type) MIME="$2"; shift ;;
   esac
   shift
 done
-if [ "$BLOCKING" = "0" ] && [ -f "$STATE/fail_persistent_copy" ]; then
+if [ "$SENSITIVE" = "1" ] && [ -f "$STATE/reject_sensitive" ]; then
   exit 1
 fi
+if [ -f "$STATE/fail_recovery_copy" ]; then
+  if [ -f "$STATE/allow_first_copy" ]; then
+    rm -f "$STATE/allow_first_copy"
+  else
+    exit 1
+  fi
+fi
+echo "$SENSITIVE" > "$STATE/last_sensitive"
 cat > "$STATE/data"
 printf '%s\n' "$MIME" > "$STATE/mime"
 if [ -f "$STATE/switch_focus_on_copy" ]; then
   printf '{{"address":"0xBBB","class":"Slack"}}\n' > "$STATE/window_json"
   rm -f "$STATE/switch_focus_on_copy"
 fi
-if [ "$BLOCKING" = "1" ] && [ -f "$STATE/blocking_paste_once" ]; then
+"#
+            ),
+        );
+        write_script(
+            "xclip",
+            &format!(
+                r#"#!/bin/sh
+STATE="{state_str}"
+OUT=0
+LOOPS=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) OUT=1 ;;
+    -loops) LOOPS="$2"; shift ;;
+  esac
+  shift
+done
+if [ "$OUT" = "1" ]; then
+  if [ ! -f "$STATE/data" ]; then
+    echo "target STRING not available" >&2
+    exit 1
+  fi
+  cat "$STATE/data"
+  exit 0
+fi
+cat > "$STATE/data"
+if [ "$LOOPS" = "1" ]; then
   while [ ! -f "$STATE/paste_consumed" ]; do
     sleep 0.02
   done
-  rm -f "$STATE/data" "$STATE/mime" "$STATE/paste_consumed"
+  rm -f "$STATE/data" "$STATE/paste_consumed"
   if [ -f "$STATE/paste_once_exit_error" ]; then
     exit 2
   fi
@@ -2468,24 +2482,21 @@ fi
 if [ -f "$STATE/fail_paste" ]; then
   exit 1
 fi
-if [ -f "$STATE/never_consume" ]; then
-  exit 0
-fi
 if [ -f "$STATE/slow_reader_700ms" ]; then
   (
-    sleep 0.7
+    # Simulate a clipboard manager reading at 150ms and a slow destination at 700ms.
+    sleep 0.15
+    cat "$STATE/data" >/dev/null 2>&1
+    sleep 0.55
     cat "$STATE/data" > "$STATE/slow_received"
-    touch "$STATE/paste_consumed"
   ) >/dev/null 2>&1 &
   exit 0
 fi
 if [ -f "$STATE/user_copy_during_paste" ]; then
   printf 'user-new-copy' > "$STATE/data"
   printf 'text/plain;charset=utf-8\n' > "$STATE/mime"
-  touch "$STATE/paste_consumed"
   exit 0
 fi
-touch "$STATE/paste_consumed"
 exit 0
 "#
             ),
@@ -2520,20 +2531,35 @@ echo "wtype" >> "$STATE/paste_calls"
         fs::write(state_dir.join("window_json"), win_a_json).expect("write win_a");
         let win_a = parse_hyprctl_active_window(win_a_json);
 
-        // Enable real Wayland blocking `--foreground --paste-once` simulation for fast tests.
-        fs::write(state_dir.join("blocking_paste_once"), b"1").expect("blocking flag");
-
-        // 1. Empty clipboard must be cleared after paste (no lingering dictated text).
-        let _ = fs::remove_file(state_dir.join("paste_consumed"));
-        inject_text("secret dictation", Some(&win_a), true).expect("empty clipboard paste");
+        // 1. Empty clipboard must be cleared after paste and use `--sensitive` on Wayland.
+        inject_text_with_timeouts("secret dictation", Some(&win_a), true, 500, 80)
+            .expect("empty clipboard paste");
         assert!(!state_dir.join("data").exists());
+        assert_eq!(
+            fs::read_to_string(state_dir.join("last_sensitive"))
+                .expect("sensitive flag")
+                .trim(),
+            "1"
+        );
+
+        // 1b. Older wl-clipboard rejecting `--sensitive` falls back cleanly to plain `wl-copy`.
+        fs::write(state_dir.join("reject_sensitive"), b"1").expect("reject sensitive");
+        inject_text_with_timeouts("compat dictation", Some(&win_a), true, 500, 80)
+            .expect("compat fallback paste");
+        assert_eq!(
+            fs::read_to_string(state_dir.join("last_sensitive"))
+                .expect("fallback flag")
+                .trim(),
+            "0"
+        );
+        let _ = fs::remove_file(state_dir.join("reject_sensitive"));
 
         // 2. Binary PNG clipboard must be restored with its MIME type.
-        let _ = fs::remove_file(state_dir.join("paste_consumed"));
         let png_bytes = b"\x89PNG\r\n\x1a\nfake-image-bytes";
         fs::write(state_dir.join("data"), png_bytes).expect("write png");
         fs::write(state_dir.join("mime"), "image/png\n").expect("write mime");
-        inject_text("hello world", Some(&win_a), true).expect("binary clipboard paste");
+        inject_text_with_timeouts("hello world", Some(&win_a), true, 500, 80)
+            .expect("binary clipboard paste");
         assert_eq!(
             fs::read(state_dir.join("data")).expect("png data"),
             png_bytes
@@ -2545,48 +2571,36 @@ echo "wtype" >> "$STATE/paste_calls"
             "image/png"
         );
 
-        // 3. Slow destination reading after 700 ms must receive transcript, not old clipboard
-        //    (tested under both blocking `--paste-once` and non-blocking fallback modes).
-        for mode_blocking in [true, false] {
-            let _ = fs::remove_file(state_dir.join("paste_consumed"));
-            let _ = fs::remove_file(state_dir.join("slow_received"));
-            if mode_blocking {
-                fs::write(state_dir.join("blocking_paste_once"), b"1").expect("blocking");
-            } else {
-                let _ = fs::remove_file(state_dir.join("blocking_paste_once"));
-            }
-            fs::write(state_dir.join("data"), b"previous clipboard").expect("prev");
-            fs::write(state_dir.join("mime"), "text/plain;charset=utf-8\n").expect("mime");
-            fs::write(state_dir.join("slow_reader_700ms"), b"1").expect("slow flag");
-            inject_text("slow target transcript", Some(&win_a), true).expect("slow paste");
-            assert_eq!(
-                fs::read_to_string(state_dir.join("slow_received")).expect("slow received"),
-                "slow target transcript"
-            );
-            assert_eq!(
-                fs::read_to_string(state_dir.join("data")).expect("restored after slow read"),
-                "previous clipboard"
-            );
-            let _ = fs::remove_file(state_dir.join("slow_reader_700ms"));
-        }
-        fs::write(state_dir.join("blocking_paste_once"), b"1").expect("restore blocking flag");
+        // 3. Slow destination reading at 700 ms (after a 150 ms clipboard manager read)
+        //    must receive transcript, not old clipboard.
+        let _ = fs::remove_file(state_dir.join("slow_received"));
+        fs::write(state_dir.join("data"), b"previous clipboard").expect("prev");
+        fs::write(state_dir.join("mime"), "text/plain;charset=utf-8\n").expect("mime");
+        fs::write(state_dir.join("slow_reader_700ms"), b"1").expect("slow flag");
+        inject_text("slow target transcript", Some(&win_a), true).expect("slow paste");
+        assert_eq!(
+            fs::read_to_string(state_dir.join("slow_received")).expect("slow received"),
+            "slow target transcript"
+        );
+        assert_eq!(
+            fs::read_to_string(state_dir.join("data")).expect("restored after slow read"),
+            "previous clipboard"
+        );
+        let _ = fs::remove_file(state_dir.join("slow_reader_700ms"));
 
         // 4. User copy during paste wait must not be overwritten by old clipboard.
-        let _ = fs::remove_file(state_dir.join("paste_consumed"));
-        let _ = fs::remove_file(state_dir.join("blocking_paste_once"));
         fs::write(state_dir.join("data"), b"old clipboard").expect("old clip");
         fs::write(state_dir.join("mime"), "text/plain;charset=utf-8\n").expect("mime");
         fs::write(state_dir.join("user_copy_during_paste"), b"1").expect("flag");
-        inject_text("dictated text", Some(&win_a), true).expect("user copy paste");
+        inject_text_with_timeouts("dictated text", Some(&win_a), true, 500, 80)
+            .expect("user copy paste");
         assert_eq!(
             fs::read_to_string(state_dir.join("data")).expect("kept user copy"),
             "user-new-copy"
         );
         let _ = fs::remove_file(state_dir.join("user_copy_during_paste"));
-        fs::write(state_dir.join("blocking_paste_once"), b"1").expect("blocking");
 
         // 5. Failed paste must NOT restore old clipboard over the transcript.
-        let _ = fs::remove_file(state_dir.join("paste_consumed"));
         fs::write(state_dir.join("data"), b"previous text").expect("prev text");
         fs::write(state_dir.join("mime"), "text/plain;charset=utf-8\n").expect("mime");
         fs::write(state_dir.join("fail_paste"), b"1").expect("fail flag");
@@ -2599,8 +2613,8 @@ echo "wtype" >> "$STATE/paste_calls"
         );
 
         // 5b. Failed paste + failed recovery copy must NOT claim transcript was copied.
-        let _ = fs::remove_file(state_dir.join("paste_consumed"));
-        fs::write(state_dir.join("fail_persistent_copy"), b"1").expect("fail recovery");
+        fs::write(state_dir.join("fail_recovery_copy"), b"1").expect("fail recovery");
+        fs::write(state_dir.join("allow_first_copy"), b"1").expect("allow first");
         let err = inject_text("lost transcript", Some(&win_a), true)
             .expect_err("failed paste + recovery must return error");
         assert!(
@@ -2608,12 +2622,12 @@ echo "wtype" >> "$STATE/paste_calls"
             "unexpected false copy claim: {err}"
         );
         assert!(err.contains("also failed copying transcript to clipboard"));
-        let _ = fs::remove_file(state_dir.join("fail_persistent_copy"));
+        let _ = fs::remove_file(state_dir.join("fail_recovery_copy"));
+        let _ = fs::remove_file(state_dir.join("allow_first_copy"));
         let _ = fs::remove_file(state_dir.join("fail_paste"));
 
         // 6. Focus change during clipboard write must block paste completely.
         let _ = fs::remove_file(state_dir.join("paste_calls"));
-        let _ = fs::remove_file(state_dir.join("paste_consumed"));
         fs::write(state_dir.join("window_json"), win_a_json).expect("reset win_a");
         fs::write(state_dir.join("switch_focus_on_copy"), b"1").expect("switch flag");
         let err = inject_text("private message", Some(&win_a), true)
@@ -2628,10 +2642,10 @@ echo "wtype" >> "$STATE/paste_calls"
 
         // 6b. Late focus change + failed recovery copy must report clipboard failure accurately.
         let _ = fs::remove_file(state_dir.join("paste_calls"));
-        let _ = fs::remove_file(state_dir.join("paste_consumed"));
         fs::write(state_dir.join("window_json"), win_a_json).expect("reset win_a");
         fs::write(state_dir.join("switch_focus_on_copy"), b"1").expect("switch flag");
-        fs::write(state_dir.join("fail_persistent_copy"), b"1").expect("fail recovery");
+        fs::write(state_dir.join("fail_recovery_copy"), b"1").expect("fail recovery");
+        fs::write(state_dir.join("allow_first_copy"), b"1").expect("allow first");
         let err = inject_text("private message 2", Some(&win_a), true)
             .expect_err("late focus change + failed recovery must error");
         assert!(err.contains("active window changed"));
@@ -2640,11 +2654,11 @@ echo "wtype" >> "$STATE/paste_calls"
             "unexpected false copy claim: {err}"
         );
         assert!(err.contains("also failed copying transcript to clipboard"));
-        let _ = fs::remove_file(state_dir.join("fail_persistent_copy"));
+        let _ = fs::remove_file(state_dir.join("fail_recovery_copy"));
+        let _ = fs::remove_file(state_dir.join("allow_first_copy"));
 
         // 7. Focus change between failed ydotool and fallback wtype must abort wtype.
         let _ = fs::remove_file(state_dir.join("paste_calls"));
-        let _ = fs::remove_file(state_dir.join("paste_consumed"));
         fs::write(state_dir.join("window_json"), win_a_json).expect("reset win_a");
         fs::write(state_dir.join("switch_focus_on_ydotool_fail"), b"1").expect("switch fallback");
         let err = inject_text("fallback guard", Some(&win_a), true)
@@ -2666,27 +2680,45 @@ echo "wtype" >> "$STATE/paste_calls"
         ));
         let _ = fs::remove_file(state_dir.join("fail_snapshot"));
 
-        // 8b. Unconfirmed blocking paste timeout must NOT restore old clipboard over transcript.
+        // 8b & 8c. X11 `xclip -loops 1`: unconfirmed timeout and unexpected non-zero helper exit
+        //          must NOT restore old clipboard over the transcript.
+        std::env::remove_var("WAYLAND_DISPLAY");
+        std::env::remove_var("HYPRLAND_INSTANCE_SIGNATURE");
+        write_script(
+            "xdotool",
+            &format!(
+                r#"#!/bin/sh
+STATE="{state_str}"
+if [ "$1" = "getactivewindow" ]; then
+  echo "999999"
+  exit 0
+fi
+if [ "$1" = "key" ] && [ -f "$STATE/x11_consume" ]; then
+  touch "$STATE/paste_consumed"
+fi
+exit 0
+"#
+            ),
+        );
+        let x11_win = ActiveWindow::from_parts(Some("Notes".into()), Some("x11:999999".into()));
         let _ = fs::remove_file(state_dir.join("paste_consumed"));
+        let _ = fs::remove_file(state_dir.join("x11_consume"));
         fs::write(state_dir.join("data"), b"previous secret").expect("prev secret");
-        fs::write(state_dir.join("mime"), "text/plain;charset=utf-8\n").expect("mime");
-        fs::write(state_dir.join("never_consume"), b"1").expect("never consume");
-        let err = inject_text_with_timeouts("unconfirmed transcript", Some(&win_a), true, 120, 150)
-            .expect_err("timeout must return error");
+        let err =
+            inject_text_with_timeouts("unconfirmed transcript", Some(&x11_win), true, 120, 80)
+                .expect_err("X11 timeout must return error");
         assert!(err.contains("paste delivery was not confirmed"));
         assert!(err.contains("transcript copied to clipboard"));
         assert_eq!(
             fs::read_to_string(state_dir.join("data")).expect("transcript kept after timeout"),
             "unconfirmed transcript"
         );
-        let _ = fs::remove_file(state_dir.join("never_consume"));
 
-        // 8c. Unexpected non-zero exit from blocking paste helper must NOT restore old clipboard.
         let _ = fs::remove_file(state_dir.join("paste_consumed"));
         fs::write(state_dir.join("data"), b"previous secret 2").expect("prev secret 2");
-        fs::write(state_dir.join("mime"), "text/plain;charset=utf-8\n").expect("mime");
+        fs::write(state_dir.join("x11_consume"), b"1").expect("x11 consume");
         fs::write(state_dir.join("paste_once_exit_error"), b"1").expect("exit error flag");
-        let err = inject_text("helper crash transcript", Some(&win_a), true)
+        let err = inject_text("helper crash transcript", Some(&x11_win), true)
             .expect_err("non-zero helper exit must return error");
         assert!(err.contains("exited unexpectedly"));
         assert!(err.contains("transcript copied to clipboard"));
@@ -2694,7 +2726,9 @@ echo "wtype" >> "$STATE/paste_calls"
             fs::read_to_string(state_dir.join("data")).expect("transcript kept after helper crash"),
             "helper crash transcript"
         );
+        let _ = fs::remove_file(state_dir.join("x11_consume"));
         let _ = fs::remove_file(state_dir.join("paste_once_exit_error"));
+        std::env::set_var("WAYLAND_DISPLAY", "wayland-test");
 
         // 9. KDE window query uses single getactivewindow + explicit window-ID classname lookup,
         //    and pre-paste recheck uses only a single getactivewindow command.
