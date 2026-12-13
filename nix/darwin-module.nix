@@ -9,6 +9,7 @@ let
   cfg = config.services.untyped;
   defaultPackage = self.packages.${pkgs.stdenv.hostPlatform.system}.untyped;
   appBin = "${cfg.appDir}/Contents/MacOS/untyped";
+  appStampPath = "${cfg.appDir}/Contents/Resources/nix-source";
   configPath = "/Users/${cfg.user}/Library/Application Support/untyped/config.json";
   settingsJson = pkgs.writeText "untyped-settings.json" (builtins.toJSON cfg.settings);
 
@@ -37,6 +38,13 @@ let
       <string>Untyped captures push-to-talk audio for local dictation.</string>
     </dict>
     </plist>
+  '';
+
+  # Record the exact unsigned Nix store inputs so activation can detect real
+  # package/plist changes without comparing against the codesign-mutated binary.
+  appStamp = pkgs.writeText "untyped-app-source" ''
+    ${cfg.package}/bin/untyped
+    ${infoPlist}
   '';
 
   # Wrapper on PATH that invokes the signed /Applications/Untyped.app binary so
@@ -116,17 +124,15 @@ in
 
       untyped_app_changed=0
       untyped_config_changed=0
-      if [ ! -f "${appBin}" ] || ! cmp -s "${cfg.package}/bin/untyped" "${appBin}"; then
-        untyped_app_changed=1
-      fi
-      if [ ! -f "${cfg.appDir}/Contents/Info.plist" ] || ! cmp -s "${infoPlist}" "${cfg.appDir}/Contents/Info.plist"; then
+      if [ ! -f "${appBin}" ] || [ ! -f "${cfg.appDir}/Contents/Info.plist" ] || [ ! -f "${appStampPath}" ] || ! cmp -s "${appStamp}" "${appStampPath}"; then
         untyped_app_changed=1
       fi
 
       if [ "$untyped_app_changed" = "1" ]; then
-        mkdir -p "${cfg.appDir}/Contents/MacOS"
+        mkdir -p "${cfg.appDir}/Contents/MacOS" "${cfg.appDir}/Contents/Resources"
         install -m 0755 "${cfg.package}/bin/untyped" "${appBin}"
         install -m 0644 "${infoPlist}" "${cfg.appDir}/Contents/Info.plist"
+        install -m 0644 "${appStamp}" "${appStampPath}"
         chown -R "${cfg.user}:staff" "${cfg.appDir}"
         /usr/bin/codesign --force --deep --sign - "${cfg.appDir}"
       fi
