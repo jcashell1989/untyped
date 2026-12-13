@@ -111,7 +111,7 @@ untyped dictate path/to/speech.wav --show-raw
 #    or your bound Hyprland/KDE shortcut), speak a sentence, and release to paste.
 ```
 
-On macOS, grant **Microphone**, **Accessibility**, and **Input Monitoring** permissions to `Untyped.app` in **System Settings → Privacy & Security** on first use. See [`client/README.md`](client/README.md) if your first paste does not land in the editor.
+On macOS, grant **Microphone**, **Input Monitoring**, and **Device Control and Data Access** (**Accessibility** on macOS 15 and earlier) to `Untyped.app` in **System Settings → Privacy & Security** on first use. See [`client/README.md`](client/README.md) if your first paste does not land in the editor.
 
 ## Data Flow & Privacy
 

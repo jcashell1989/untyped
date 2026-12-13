@@ -442,8 +442,8 @@ fn verify_paste_destination_current(started: &ActiveWindow) -> Result<(), String
     verify_paste_destination_id(started, current.window_id.as_deref())?;
     match (&started.ax_window, &current.ax_window) {
         (Some(start_ax), Some(curr_ax)) if start_ax == curr_ax => Ok(()),
-        (Some(_), Some(_)) => Err("active window changed during dictation".to_string()),
-        _ => Err("could not confirm active window before pasting".to_string()),
+        (None, None) => Ok(()),
+        _ => Err("active window changed during dictation".to_string()),
     }
 }
 
@@ -1359,6 +1359,9 @@ mod macos_native {
     const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
     const K_CG_EVENT_TAP_OPTION_LISTEN_ONLY: u32 = 1;
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_CF_NUMBER_SINT64_TYPE: isize = 4;
+    const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1;
+    const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 16;
 
     const K_CG_EVENT_KEY_DOWN: u32 = 10;
     const K_CG_EVENT_FLAGS_CHANGED: u32 = 12;
@@ -1404,12 +1407,14 @@ mod macos_native {
         ) -> *mut c_void;
         fn CGEventSetFlags(event: *mut c_void, flags: u64);
         fn CGEventPost(tap: u32, event: *mut c_void);
+        fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> *mut c_void;
     }
 
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
         fn AXIsProcessTrusted() -> bool;
         fn AXUIElementCreateSystemWide() -> *mut c_void;
+        fn AXUIElementCreateApplication(pid: i32) -> *mut c_void;
         fn AXUIElementCopyAttributeValue(
             element: *mut c_void,
             attribute: *const c_void,
@@ -1424,6 +1429,11 @@ mod macos_native {
         fn CFHash(cf: *const c_void) -> usize;
         fn CFRetain(cf: *const c_void) -> *const c_void;
         fn CFEqual(cf1: *const c_void, cf2: *const c_void) -> bool;
+        fn CFArrayGetCount(the_array: *const c_void) -> isize;
+        fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
+        fn CFDictionaryGetValue(the_dict: *const c_void, key: *const c_void) -> *const c_void;
+        fn CFNumberGetValue(number: *const c_void, the_type: isize, value_ptr: *mut c_void)
+            -> bool;
         fn CFStringCreateWithCString(
             alloc: *const c_void,
             c_str: *const c_char,
@@ -1538,80 +1548,271 @@ mod macos_native {
         }
     }
 
-    unsafe fn ax_copy_attr(element: *mut c_void, attr_name: &[u8]) -> *mut c_void {
-        let key = CFStringCreateWithCString(
-            ptr::null(),
-            attr_name.as_ptr().cast::<c_char>(),
-            K_CF_STRING_ENCODING_UTF8,
-        );
+    unsafe fn ax_copy_attr_with_err(element: *mut c_void, attr_name: &CStr) -> (*mut c_void, i32) {
+        let key =
+            CFStringCreateWithCString(ptr::null(), attr_name.as_ptr(), K_CF_STRING_ENCODING_UTF8);
         if key.is_null() {
-            return ptr::null_mut();
+            return (ptr::null_mut(), -1);
         }
         let mut val: *mut c_void = ptr::null_mut();
         let err = AXUIElementCopyAttributeValue(element, key, &mut val);
         CFRelease(key as *mut c_void);
         if err == 0 {
-            val
+            (val, 0)
         } else {
             if !val.is_null() {
                 CFRelease(val);
             }
-            ptr::null_mut()
+            (ptr::null_mut(), err)
         }
     }
 
-    /// Return the actual keyboard-focused macOS application and window via Accessibility
-    /// (`AXFocusedApplication` + `AXFocusedWindow`), capturing floating panels and sheets
-    /// rather than relying on layer-0 window z-order.
+    unsafe fn cf_dict_get_i64(dict: *const c_void, key: &CStr) -> Option<i64> {
+        let cf_key =
+            CFStringCreateWithCString(ptr::null(), key.as_ptr(), K_CF_STRING_ENCODING_UTF8);
+        if cf_key.is_null() {
+            return None;
+        }
+        let cf_num = CFDictionaryGetValue(dict, cf_key);
+        CFRelease(cf_key as *mut c_void);
+        if cf_num.is_null() {
+            return None;
+        }
+        let mut out: i64 = 0;
+        if CFNumberGetValue(
+            cf_num,
+            K_CF_NUMBER_SINT64_TYPE,
+            (&mut out as *mut i64).cast::<c_void>(),
+        ) {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    unsafe fn frontmost_app_via_workspace() -> Option<(i32, Option<String>)> {
+        with_autorelease_pool(|| {
+            let ws_cls = objc_getClass(c"NSWorkspace".as_ptr());
+            if ws_cls.is_null() {
+                return None;
+            }
+            let ws = msg_ptr_0(ws_cls, sel_registerName(c"sharedWorkspace".as_ptr()));
+            if ws.is_null() {
+                return None;
+            }
+            let app = msg_ptr_0(ws, sel_registerName(c"frontmostApplication".as_ptr()));
+            if app.is_null() {
+                return None;
+            }
+            let pid = msg_i32_0(app, sel_registerName(c"processIdentifier".as_ptr()));
+            if pid <= 0 {
+                return None;
+            }
+            let name_obj = msg_ptr_0(app, sel_registerName(c"localizedName".as_ptr()));
+            let app_name = if !name_obj.is_null() {
+                let cstr = msg_cstr_0(name_obj, sel_registerName(c"UTF8String".as_ptr()));
+                if !cstr.is_null() {
+                    let s = CStr::from_ptr(cstr).to_string_lossy().trim().to_string();
+                    if s.is_empty() {
+                        None
+                    } else {
+                        Some(s)
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            Some((pid, app_name))
+        })
+    }
+
+    unsafe fn topmost_cg_window_number_for_pid(target_pid: i32) -> Option<i64> {
+        let list = CGWindowListCopyWindowInfo(
+            K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+            0,
+        );
+        if list.is_null() {
+            return None;
+        }
+        let count = CFArrayGetCount(list as *const c_void);
+        let mut fallback_non_zero: Option<i64> = None;
+        let mut result: Option<i64> = None;
+        for idx in 0..count {
+            let dict = CFArrayGetValueAtIndex(list as *const c_void, idx);
+            if dict.is_null() {
+                continue;
+            }
+            let Some(owner_pid) = cf_dict_get_i64(dict, c"kCGWindowOwnerPID") else {
+                continue;
+            };
+            if owner_pid != i64::from(target_pid) {
+                continue;
+            }
+            let Some(win_num) = cf_dict_get_i64(dict, c"kCGWindowNumber") else {
+                continue;
+            };
+            if win_num <= 0 {
+                continue;
+            }
+            let layer = cf_dict_get_i64(dict, c"kCGWindowLayer").unwrap_or(0);
+            if layer == 0 {
+                result = Some(win_num);
+                break;
+            }
+            if layer > 0 && fallback_non_zero.is_none() {
+                fallback_non_zero = Some(win_num);
+            }
+        }
+        CFRelease(list);
+        result.or(fallback_non_zero)
+    }
+
+    /// Return the keyboard-focused macOS application and window via Accessibility
+    /// (`AXFocusedApplication` / `NSWorkspace.frontmostApplication` + `AXFocusedWindow`,
+    /// falling back to `AXFocusedUIElement.AXWindow`, `AXMainWindow`, `AXWindows[0]`, or
+    /// the frontmost app's topmost `CGWindowNumber` for apps whose AX tree omits window attributes).
     pub fn focused_window() -> ActiveWindow {
         unsafe {
-            if !AXIsProcessTrusted() {
+            let ax_trusted = AXIsProcessTrusted();
+            if !ax_trusted {
                 return ActiveWindow::default();
             }
+
             let system_wide = AXUIElementCreateSystemWide();
-            if system_wide.is_null() {
-                return ActiveWindow::default();
-            }
-            let focused_app = ax_copy_attr(system_wide, b"AXFocusedApplication\0");
-            CFRelease(system_wide);
-            if focused_app.is_null() {
-                return ActiveWindow::default();
-            }
+            let (mut focused_app, app_err) = if !system_wide.is_null() {
+                ax_copy_attr_with_err(system_wide, c"AXFocusedApplication")
+            } else {
+                (ptr::null_mut(), -1)
+            };
 
             let mut pid: i32 = 0;
-            let pid_err = AXUIElementGetPid(focused_app, &mut pid);
-            let title_cf = ax_copy_attr(focused_app, b"AXTitle\0");
-            let app_name = cf_string_to_rust(title_cf);
-            if !title_cf.is_null() {
-                CFRelease(title_cf);
+            let mut app_name: Option<String> = None;
+
+            if !focused_app.is_null() {
+                let pid_err = AXUIElementGetPid(focused_app, &mut pid);
+                if pid_err != 0 || pid <= 0 {
+                    CFRelease(focused_app);
+                    focused_app = ptr::null_mut();
+                    pid = 0;
+                } else {
+                    let (title_cf, _) = ax_copy_attr_with_err(focused_app, c"AXTitle");
+                    app_name = cf_string_to_rust(title_cf);
+                    if !title_cf.is_null() {
+                        CFRelease(title_cf);
+                    }
+                }
             }
 
-            let focused_win = ax_copy_attr(focused_app, b"AXFocusedWindow\0");
-            CFRelease(focused_app);
-
-            if pid_err != 0 || pid <= 0 || pid as u32 == std::process::id() || focused_win.is_null()
-            {
-                if !focused_win.is_null() {
-                    CFRelease(focused_win);
+            if focused_app.is_null() {
+                if let Some((ws_pid, ws_name)) = frontmost_app_via_workspace() {
+                    pid = ws_pid;
+                    app_name = ws_name;
+                    focused_app = AXUIElementCreateApplication(pid);
                 }
+            }
+
+            if pid <= 0 || pid as u32 == std::process::id() {
+                if !focused_app.is_null() {
+                    CFRelease(focused_app);
+                }
+                if !system_wide.is_null() {
+                    CFRelease(system_wide);
+                }
+                eprintln!(
+                    "macOS active window lookup failed: no focused application (ax_err={app_err}, pid={pid})"
+                );
+                return ActiveWindow::default();
+            }
+
+            let mut focused_win: *mut c_void = ptr::null_mut();
+            let mut win_err: i32 = 0;
+
+            if !focused_app.is_null() {
+                let (w, e) = ax_copy_attr_with_err(focused_app, c"AXFocusedWindow");
+                focused_win = w;
+                win_err = e;
+
+                if focused_win.is_null() {
+                    let (el, _) = ax_copy_attr_with_err(focused_app, c"AXFocusedUIElement");
+                    let el = if !el.is_null() {
+                        el
+                    } else if !system_wide.is_null() {
+                        ax_copy_attr_with_err(system_wide, c"AXFocusedUIElement").0
+                    } else {
+                        ptr::null_mut()
+                    };
+                    if !el.is_null() {
+                        let (w2, _) = ax_copy_attr_with_err(el, c"AXWindow");
+                        focused_win = w2;
+                        CFRelease(el);
+                    }
+                }
+
+                if focused_win.is_null() {
+                    let (w3, _) = ax_copy_attr_with_err(focused_app, c"AXMainWindow");
+                    focused_win = w3;
+                }
+
+                if focused_win.is_null() {
+                    let (wins, _) = ax_copy_attr_with_err(focused_app, c"AXWindows");
+                    if !wins.is_null() {
+                        if CFArrayGetCount(wins as *const c_void) > 0 {
+                            let first = CFArrayGetValueAtIndex(wins as *const c_void, 0);
+                            if !first.is_null() {
+                                let _ = CFRetain(first);
+                                focused_win = first as *mut c_void;
+                            }
+                        }
+                        CFRelease(wins);
+                    }
+                }
+
+                CFRelease(focused_app);
+            }
+
+            if !system_wide.is_null() {
+                CFRelease(system_wide);
+            }
+
+            if !focused_win.is_null() {
+                let win_hash = (CFHash(focused_win as *const c_void) as u64).max(1);
+                let ax_window = AxWindowRef::from_owned(focused_win);
                 return ActiveWindow {
                     app_name,
-                    window_id: None,
+                    window_id: format_macos_window_id(i64::from(pid), win_hash),
+                    ax_window,
+                };
+            }
+
+            if let Some(cg_win_num) = topmost_cg_window_number_for_pid(pid) {
+                return ActiveWindow {
+                    app_name,
+                    window_id: Some(format!("macos:{pid}:cg:{cg_win_num}")),
                     ax_window: None,
                 };
             }
 
-            let win_hash = CFHash(focused_win as *const c_void) as u64;
-            let ax_window = AxWindowRef::from_owned(focused_win);
+            eprintln!(
+                "macOS active window lookup failed for app={} pid={} (ax_app_err={app_err}, ax_win_err={win_err})",
+                app_name.as_deref().unwrap_or("unknown"),
+                pid
+            );
             ActiveWindow {
                 app_name,
-                window_id: format_macos_window_id(i64::from(pid), win_hash),
-                ax_window,
+                window_id: None,
+                ax_window: None,
             }
         }
     }
 
     // Typed Objective-C message send helpers (non-variadic for ARM64 ABI safety).
+    unsafe fn msg_i32_0(obj: *mut c_void, sel: *mut c_void) -> i32 {
+        let f: extern "C" fn(*mut c_void, *mut c_void) -> i32 =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        f(obj, sel)
+    }
     unsafe fn msg_ptr_0(obj: *mut c_void, sel: *mut c_void) -> *mut c_void {
         let f: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
             std::mem::transmute(objc_msgSend as *const c_void);
@@ -2076,7 +2277,7 @@ mod macos_native {
         }
         if !ax_ok {
             eprintln!(
-                "warning: Accessibility is not granted for this process; Cmd+V auto-paste requires System Settings -> Privacy & Security -> Accessibility"
+                "warning: Accessibility is not granted for this process; Cmd+V auto-paste requires System Settings -> Privacy & Security -> Device Control and Data Access (Accessibility on macOS 15 and earlier)"
             );
         }
 

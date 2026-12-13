@@ -36,7 +36,7 @@ untyped status
 
 Grant permissions in **System Settings → Privacy & Security** on first use:
 - **Microphone** (for `Untyped.app`)
-- **Accessibility** and **Input Monitoring** (for push-to-talk `CGEventTap` + `Cmd+V` paste)
+- **Input Monitoring** and **Device Control and Data Access** (**Accessibility** on macOS 15 and earlier) for push-to-talk `CGEventTap` + `Cmd+V` paste
 
 ### Keeping macOS permissions across upgrades
 
