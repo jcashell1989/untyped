@@ -132,7 +132,9 @@ impl ClientConfig {
                 .create_new(true)
                 .mode(0o600)
                 .open(&tmp_path)
-                .map_err(|err| format!("failed creating temp config {}: {err}", tmp_path.display()))?;
+                .map_err(|err| {
+                    format!("failed creating temp config {}: {err}", tmp_path.display())
+                })?;
             if let Err(err) = tmp_file
                 .write_all(payload.as_bytes())
                 .and_then(|()| tmp_file.sync_all())
@@ -161,10 +163,7 @@ mod tests {
 
     #[test]
     fn round_trips_config_with_defaults_and_private_permissions() {
-        let dir = std::env::temp_dir().join(format!(
-            "untyped-cfg-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("untyped-cfg-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let path = dir.join("config.json");
         let cfg = ClientConfig::default();

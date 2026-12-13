@@ -125,7 +125,10 @@ fn parse_query_params(query: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-fn split_host_and_port<'a>(authority: &'a str, label: &str) -> Result<(&'a str, Option<u16>), String> {
+fn split_host_and_port<'a>(
+    authority: &'a str,
+    label: &str,
+) -> Result<(&'a str, Option<u16>), String> {
     if authority.is_empty() {
         return Err(format!("{label} has an empty host"));
     }
@@ -177,7 +180,9 @@ fn is_loopback_host(host: &str) -> bool {
 pub fn validate_secure_endpoint_url(url: &str, label: &str) -> Result<String, String> {
     let trimmed = url.trim();
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(format!("{label} must be a valid URL without control characters"));
+        return Err(format!(
+            "{label} must be a valid URL without control characters"
+        ));
     }
     let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
         (true, r)
@@ -218,8 +223,7 @@ fn validate_oidc_discovery(
 
 fn parse_loopback_bind(redirect_uri: &str) -> Result<(String, String), String> {
     let trimmed = redirect_uri.trim();
-    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
-        || trimmed.contains(['?', '#'])
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) || trimmed.contains(['?', '#'])
     {
         return Err(format!(
             "redirect_uri must not contain query, fragment, or control characters: {redirect_uri}"
@@ -272,8 +276,8 @@ fn keyring_entry() -> Result<keyring::Entry, String> {
 }
 
 fn save_tokens(tokens: &StoredTokens) -> Result<(), String> {
-    let payload = serde_json::to_string(tokens)
-        .map_err(|err| format!("failed serializing tokens: {err}"))?;
+    let payload =
+        serde_json::to_string(tokens).map_err(|err| format!("failed serializing tokens: {err}"))?;
     keyring_entry()?
         .set_password(&payload)
         .map_err(|err| format!("failed storing tokens in OS keyring: {err}"))
@@ -417,7 +421,9 @@ fn wait_for_oauth_callback(
                         )
                         .as_bytes(),
                     );
-                    return Err("OAuth callback state mismatch or missing authorization code".to_string());
+                    return Err(
+                        "OAuth callback state mismatch or missing authorization code".to_string(),
+                    );
                 }
 
                 let html = "<!doctype html><html><body style='font-family:system-ui;padding:2rem'><h2>Untyped signed in</h2><p>You can close this tab and return to Untyped.</p></body></html>";
@@ -514,7 +520,8 @@ pub fn login(cfg: &ClientConfig) -> Result<(), String> {
     let stored = StoredTokens {
         access_token: token_resp.access_token,
         refresh_token: token_resp.refresh_token,
-        expires_at: now_unix_seconds().saturating_add(expires_in.saturating_sub(TOKEN_SKEW_SECONDS)),
+        expires_at: now_unix_seconds()
+            .saturating_add(expires_in.saturating_sub(TOKEN_SKEW_SECONDS)),
     };
     save_tokens(&stored)
 }
@@ -543,7 +550,8 @@ fn refresh_tokens(cfg: &ClientConfig, refresh_token: &str) -> Result<StoredToken
         refresh_token: token_resp
             .refresh_token
             .or_else(|| Some(refresh_token.to_string())),
-        expires_at: now_unix_seconds().saturating_add(expires_in.saturating_sub(TOKEN_SKEW_SECONDS)),
+        expires_at: now_unix_seconds()
+            .saturating_add(expires_in.saturating_sub(TOKEN_SKEW_SECONDS)),
     };
     save_tokens(&updated)?;
     Ok(updated)
@@ -558,9 +566,8 @@ pub fn get_valid_access_token(cfg: &ClientConfig, force_refresh: bool) -> Result
         }
     }
 
-    let stored = load_tokens()?.ok_or_else(|| {
-        "not signed in; run `untyped login` first".to_string()
-    })?;
+    let stored =
+        load_tokens()?.ok_or_else(|| "not signed in; run `untyped login` first".to_string())?;
 
     if !force_refresh && now_unix_seconds() < stored.expires_at {
         return Ok(stored.access_token);
@@ -661,14 +668,18 @@ mod tests {
 
             // 2. Non-GET method must return 405 and keep waiting.
             let mut s2 = std::net::TcpStream::connect(addr).expect("connect 2");
-            let _ = s2.write_all(b"POST /callback?code=abc&state=st1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            let _ = s2.write_all(
+                b"POST /callback?code=abc&state=st1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            );
             let mut resp2 = String::new();
             let _ = s2.read_to_string(&mut resp2);
             assert!(resp2.starts_with("HTTP/1.1 405"));
 
             // 3. Valid GET callback succeeds.
             let mut s3 = std::net::TcpStream::connect(addr).expect("connect 3");
-            let _ = s3.write_all(b"GET /callback?code=good_code&state=st1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            let _ = s3.write_all(
+                b"GET /callback?code=good_code&state=st1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            );
             let mut resp3 = String::new();
             let _ = s3.read_to_string(&mut resp3);
             assert!(resp3.starts_with("HTTP/1.1 200"));

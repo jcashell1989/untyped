@@ -82,10 +82,8 @@ mod imp {
                         &supported.into(),
                         move |data: &[u16], _| {
                             if let Ok(mut guard) = samples_cb.lock() {
-                                guard.extend(
-                                    data.iter()
-                                        .map(|&s| ((s as f32) - 32768.0) / 32768.0),
-                                );
+                                guard
+                                    .extend(data.iter().map(|&s| ((s as f32) - 32768.0) / 32768.0));
                             }
                         },
                         err_fn,
@@ -122,8 +120,7 @@ mod imp {
                     .map_err(|_| "audio buffer lock poisoned".to_string())?
                     .clone();
                 let pcm = wav::resample_f32_to_pcm16_16k(&raw, channels, sample_rate);
-                let wav_bytes =
-                    wav::encode_pcm16_samples_as_wav(&pcm, wav::TARGET_SAMPLE_RATE);
+                let wav_bytes = wav::encode_pcm16_samples_as_wav(&pcm, wav::TARGET_SAMPLE_RATE);
                 Ok(CapturedAudio {
                     wav_bytes,
                     input_device,
@@ -168,28 +165,14 @@ mod imp {
     impl Recorder {
         pub fn start() -> Result<Self, String> {
             let mut child = Command::new("pw-record")
-                .args([
-                    "--format=s16",
-                    "--rate=16000",
-                    "--channels=1",
-                    "-",
-                ])
+                .args(["--format=s16", "--rate=16000", "--channels=1", "-"])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .spawn()
                 .or_else(|_| {
                     Command::new("arecord")
                         .args([
-                            "-q",
-                            "-f",
-                            "S16_LE",
-                            "-r",
-                            "16000",
-                            "-c",
-                            "1",
-                            "-t",
-                            "raw",
-                            "-",
+                            "-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw", "-",
                         ])
                         .stdout(Stdio::piped())
                         .stderr(Stdio::null())

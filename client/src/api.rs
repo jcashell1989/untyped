@@ -38,11 +38,7 @@ pub struct DictateResponse {
     pub warnings: Vec<String>,
 }
 
-fn build_multipart_body(
-    boundary: &str,
-    wav_bytes: &[u8],
-    opts: &DictateOptions,
-) -> Vec<u8> {
+fn build_multipart_body(boundary: &str, wav_bytes: &[u8], opts: &DictateOptions) -> Vec<u8> {
     let mut body = Vec::with_capacity(wav_bytes.len() + 1024);
 
     let mut push_field = |name: &str, value: &str| {
@@ -81,6 +77,15 @@ fn build_multipart_body(
     body
 }
 
+pub const DICTATE_HTTP_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GatewayHealth {
+    Ready,
+    NotReady(String),
+    Unreachable(String),
+}
+
 fn post_dictate(
     gateway_url: &str,
     token: &str,
@@ -89,7 +94,7 @@ fn post_dictate(
 ) -> Result<DictateResponse, ureq::Error> {
     let url = format!("{}/v1/dictate", gateway_url.trim_end_matches('/'));
     let cfg = ureq::config::Config::builder()
-        .timeout_global(Some(Duration::from_secs(30)))
+        .timeout_global(Some(DICTATE_HTTP_TIMEOUT))
         .max_redirects(0)
         .build();
     let agent = ureq::Agent::new_with_config(cfg);
@@ -134,8 +139,11 @@ pub fn dictate_wav(
     }
 }
 
-pub fn check_gateway_health(cfg: &ClientConfig) -> Result<String, String> {
-    let gateway_url = auth::validate_secure_endpoint_url(&cfg.gateway_url, "gateway_url")?;
+pub fn check_gateway_health(cfg: &ClientConfig) -> GatewayHealth {
+    let gateway_url = match auth::validate_secure_endpoint_url(&cfg.gateway_url, "gateway_url") {
+        Ok(url) => url,
+        Err(err) => return GatewayHealth::Unreachable(err),
+    };
     let url = format!("{}/readyz", gateway_url.trim_end_matches('/'));
     let agent = ureq::Agent::new_with_config(
         ureq::config::Config::builder()
@@ -143,13 +151,19 @@ pub fn check_gateway_health(cfg: &ClientConfig) -> Result<String, String> {
             .max_redirects(0)
             .build(),
     );
-    let mut resp = agent
-        .get(&url)
-        .call()
-        .map_err(|err| format!("gateway readiness probe failed: {err}"))?;
-    resp.body_mut()
-        .read_to_string()
-        .map_err(|err| format!("invalid readiness response: {err}"))
+    match agent.get(&url).call() {
+        Ok(mut resp) => match resp.body_mut().read_to_string() {
+            Ok(_) => GatewayHealth::Ready,
+            Err(err) => GatewayHealth::NotReady(format!("invalid readiness response: {err}")),
+        },
+        Err(ureq::Error::StatusCode(503)) => {
+            GatewayHealth::NotReady("online, transcription service unavailable".to_string())
+        }
+        Err(ureq::Error::StatusCode(code)) => {
+            GatewayHealth::NotReady(format!("online, readiness returned HTTP {code}"))
+        }
+        Err(err) => GatewayHealth::Unreachable(format!("gateway readiness probe failed: {err}")),
+    }
 }
 
 #[cfg(test)]
@@ -246,5 +260,62 @@ mod tests {
         let wav = vec![0u8; 100];
         let err = dictate_wav(&cfg, &wav, &opts).expect_err("must reject cleartext remote http");
         assert!(err.contains("https://"));
+    }
+
+    #[test]
+    fn health_probe_distinguishes_ready_not_ready_and_unreachable() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let spawn_once = |status: &'static str, body: &'static str| -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+            let addr = listener.local_addr().expect("local addr");
+            thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf);
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            });
+            format!("http://{addr}")
+        };
+
+        let ready_cfg = ClientConfig {
+            gateway_url: spawn_once("200 OK", r#"{"status":"ready"}"#),
+            ..Default::default()
+        };
+        assert_eq!(check_gateway_health(&ready_cfg), GatewayHealth::Ready);
+
+        let not_ready_cfg = ClientConfig {
+            gateway_url: spawn_once("503 Service Unavailable", r#"{"status":"not_ready"}"#),
+            ..Default::default()
+        };
+        assert!(matches!(
+            check_gateway_health(&not_ready_cfg),
+            GatewayHealth::NotReady(msg) if msg.contains("transcription service unavailable")
+        ));
+
+        let closed_listener = TcpListener::bind("127.0.0.1:0").expect("bind closed port");
+        let closed_addr = closed_listener.local_addr().expect("closed addr");
+        drop(closed_listener);
+        let down_cfg = ClientConfig {
+            gateway_url: format!("http://{closed_addr}"),
+            ..Default::default()
+        };
+        assert!(matches!(
+            check_gateway_health(&down_cfg),
+            GatewayHealth::Unreachable(_)
+        ));
+    }
+
+    #[test]
+    fn dictate_http_timeout_covers_gateway_pipeline_window() {
+        // Gateway allows 90s whisper + 15s cleanup + 5s prosody = 110s.
+        assert!(DICTATE_HTTP_TIMEOUT >= Duration::from_secs(115));
     }
 }

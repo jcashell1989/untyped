@@ -49,7 +49,7 @@ enum Commands {
     Dictate {
         /// Path to a 16 kHz mono WAV file
         file: PathBuf,
-        /// Optional style override (chat, email, notes, code, raw)
+        /// Optional style override (auto, general, chat, email, notes, code, raw)
         #[arg(long)]
         style: Option<String>,
         /// Optional target application name for style selection
@@ -85,7 +85,7 @@ enum ConfigAction {
     },
     /// Set macOS push-to-talk modifier hotkey (right_option, left_option, right_command, fn)
     SetHotkey { hotkey: String },
-    /// Set default formatting style (chat, email, notes, code, raw, or "auto")
+    /// Set default formatting style (auto, general, chat, email, notes, code, or raw)
     SetStyle { style: String },
     /// Set comma-separated custom vocabulary terms to preserve
     SetTerms { terms: String },
@@ -101,10 +101,52 @@ fn parse_bool_flag(raw: &str) -> Result<bool, String> {
     }
 }
 
+fn parse_style_choice(style: &str) -> Result<Option<String>, String> {
+    let normalized = style.trim().to_ascii_lowercase();
+    if normalized == "auto" || normalized.is_empty() {
+        Ok(None)
+    } else if matches!(
+        normalized.as_str(),
+        "general" | "chat" | "email" | "notes" | "code" | "raw"
+    ) {
+        Ok(Some(normalized))
+    } else {
+        Err(format!(
+            "unsupported style '{style}'; use auto, general, chat, email, notes, code, or raw"
+        ))
+    }
+}
+
+fn read_validated_wav_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let meta =
+        fs::metadata(path).map_err(|err| format!("failed inspecting {}: {err}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    if meta.len() == 0 {
+        return Err(format!("{} is empty", path.display()));
+    }
+    if meta.len() > wav::MAX_AUDIO_UPLOAD_BYTES as u64 {
+        return Err(format!(
+            "{} is too large ({} bytes; maximum supported size is {} bytes)",
+            path.display(),
+            meta.len(),
+            wav::MAX_AUDIO_UPLOAD_BYTES
+        ));
+    }
+    let bytes =
+        fs::read(path).map_err(|err| format!("failed reading {}: {err}", path.display()))?;
+    wav::validate_wav_upload(&bytes, wav::MAX_AUDIO_UPLOAD_BYTES)
+        .map_err(|err| format!("{}: {err}", path.display()))?;
+    Ok(bytes)
+}
+
 fn run(cli: Cli) -> Result<(), String> {
     let mut cfg = ClientConfig::load()?;
 
-    let command = cli.command.unwrap_or(Commands::Daemon { debug_keys: false });
+    let command = cli
+        .command
+        .unwrap_or(Commands::Daemon { debug_keys: false });
     match command {
         Commands::Login => {
             auth::login(&cfg)?;
@@ -140,10 +182,13 @@ fn run(cli: Cli) -> Result<(), String> {
             no_emphasis,
             show_raw,
         } => {
-            let bytes = fs::read(&file)
-                .map_err(|err| format!("failed reading {}: {err}", file.display()))?;
+            let resolved_style = match style {
+                Some(raw) => parse_style_choice(&raw)?,
+                None => cfg.default_style.clone(),
+            };
+            let bytes = read_validated_wav_file(&file)?;
             let opts = DictateOptions {
-                style: style.or(cfg.default_style.clone()),
+                style: resolved_style,
                 app_name: app,
                 emphasis: cfg.emphasis && !no_emphasis,
                 preserve_terms: cfg.preserve_terms.clone(),
@@ -168,14 +213,23 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Status => {
             let path = ClientConfig::config_path()?;
             let signed_in = auth::has_stored_session();
-            let daemon = platform::send_daemon_command("status")
-                .unwrap_or_else(|_| "stopped".to_string());
-            let gateway = api::check_gateway_health(&cfg)
-                .map(|_| "ready".to_string())
-                .unwrap_or_else(|err| format!("unreachable ({err})"));
+            let daemon =
+                platform::send_daemon_command("status").unwrap_or_else(|_| "stopped".to_string());
+            let gateway = match api::check_gateway_health(&cfg) {
+                api::GatewayHealth::Ready => "ready".to_string(),
+                api::GatewayHealth::NotReady(reason) => format!("not ready ({reason})"),
+                api::GatewayHealth::Unreachable(err) => format!("unreachable ({err})"),
+            };
             println!("config:  {}", path.display());
             println!("gateway: {} [{}]", cfg.gateway_url, gateway);
-            println!("auth:    {}", if signed_in { "signed in" } else { "not signed in" });
+            println!(
+                "auth:    {}",
+                if signed_in {
+                    "signed in"
+                } else {
+                    "not signed in"
+                }
+            );
             println!("daemon:  {daemon}");
             println!("hotkey:  {}", cfg.macos_hotkey);
         }
@@ -218,19 +272,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 println!("Updated macos_hotkey in {}", saved.display());
             }
             ConfigAction::SetStyle { style } => {
-                let normalized = style.trim().to_ascii_lowercase();
-                if normalized == "auto" || normalized.is_empty() {
-                    cfg.default_style = None;
-                } else if matches!(
-                    normalized.as_str(),
-                    "chat" | "email" | "notes" | "code" | "raw"
-                ) {
-                    cfg.default_style = Some(normalized);
-                } else {
-                    return Err(format!(
-                        "unsupported style '{style}'; use auto, chat, email, notes, code, or raw"
-                    ));
-                }
+                cfg.default_style = parse_style_choice(&style)?;
                 let saved = cfg.save()?;
                 println!("Updated default_style in {}", saved.display());
             }
@@ -261,5 +303,50 @@ fn main() -> ExitCode {
             eprintln!("error: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_general_and_auto_styles() {
+        assert_eq!(
+            parse_style_choice("general").unwrap(),
+            Some("general".to_string())
+        );
+        assert_eq!(parse_style_choice("auto").unwrap(), None);
+        assert_eq!(
+            parse_style_choice("chat").unwrap(),
+            Some("chat".to_string())
+        );
+        assert!(parse_style_choice("poetry").is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_or_empty_local_files_before_upload() {
+        let dir = std::env::temp_dir().join(format!("untyped-main-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let empty = dir.join("empty.wav");
+        fs::write(&empty, b"").expect("write empty");
+        assert!(read_validated_wav_file(&empty).is_err());
+
+        let text = dir.join("secret.txt");
+        fs::write(&text, b"not an audio recording").expect("write text");
+        assert!(read_validated_wav_file(&text).is_err());
+
+        let valid = dir.join("valid.wav");
+        let wav_bytes =
+            wav::encode_pcm16_samples_as_wav(&[0, 120, -90, 40], wav::TARGET_SAMPLE_RATE);
+        fs::write(&valid, &wav_bytes).expect("write valid wav");
+        assert_eq!(
+            read_validated_wav_file(&valid).expect("valid wav"),
+            wav_bytes
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,6 +1,7 @@
-use std::fs::{self, DirBuilder, Permissions};
+use std::fs::{self, DirBuilder, OpenOptions, Permissions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -15,7 +16,10 @@ use crate::wav;
 
 const MIN_RECORDING_MS: u128 = 250;
 const RELEASE_TAIL_MS: u64 = 150;
-const CLIPBOARD_RESTORE_DELAY_MS: u64 = 150;
+const CLIPBOARD_RESTORE_DELAY_MS: u64 = 300;
+const DAEMON_CONTROL_TIMEOUT_SECS: u64 = 10;
+const DAEMON_DICTATE_TIMEOUT_SECS: u64 = 125;
+const MAX_DAEMON_REPLY_BYTES: u64 = 2 * 1024 * 1024;
 
 #[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,8 +115,12 @@ fn ensure_private_socket_dir(dir: &Path) -> Result<(), String> {
         }
     }
 
-    let meta = fs::symlink_metadata(dir)
-        .map_err(|err| format!("failed inspecting socket directory {}: {err}", dir.display()))?;
+    let meta = fs::symlink_metadata(dir).map_err(|err| {
+        format!(
+            "failed inspecting socket directory {}: {err}",
+            dir.display()
+        )
+    })?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(format!(
             "socket directory {} must be a real directory",
@@ -136,11 +144,66 @@ fn ensure_private_socket_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn bind_private_socket(path: &Path) -> Result<UnixListener, String> {
+#[derive(Debug)]
+struct DaemonLock {
+    _file: fs::File,
+}
+
+fn acquire_daemon_lock(dir: &Path) -> Result<DaemonLock, String> {
+    // LOCK_EX (2) | LOCK_NB (4) are identical on Linux and macOS/BSD.
+    const LOCK_EX: std::ffi::c_int = 2;
+    const LOCK_NB: std::ffi::c_int = 4;
+    extern "C" {
+        fn flock(fd: std::ffi::c_int, operation: std::ffi::c_int) -> std::ffi::c_int;
+    }
+
+    let lock_path = dir.join("untyped.lock");
+    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!(
+                "daemon lock path {} must be a regular file",
+                lock_path.display()
+            ));
+        }
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(|err| format!("failed opening daemon lock {}: {err}", lock_path.display()))?;
+    fs::set_permissions(&lock_path, Permissions::from_mode(0o600)).map_err(|err| {
+        format!(
+            "failed setting owner-only permissions on daemon lock {}: {err}",
+            lock_path.display()
+        )
+    })?;
+
+    let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == ErrorKind::WouldBlock {
+            return Err(format!(
+                "another untyped daemon is already running for this session (lock held at {})",
+                lock_path.display()
+            ));
+        }
+        return Err(format!(
+            "failed acquiring daemon lock {}: {err}",
+            lock_path.display()
+        ));
+    }
+    Ok(DaemonLock { _file: file })
+}
+
+fn bind_private_socket(path: &Path) -> Result<(UnixListener, DaemonLock), String> {
     let parent = path
         .parent()
         .ok_or_else(|| format!("socket path {} has no parent directory", path.display()))?;
     ensure_private_socket_dir(parent)?;
+    let lock = acquire_daemon_lock(parent)?;
 
     if fs::symlink_metadata(path).is_ok() {
         fs::remove_file(path)
@@ -154,7 +217,7 @@ fn bind_private_socket(path: &Path) -> Result<UnixListener, String> {
             path.display()
         )
     })?;
-    Ok(listener)
+    Ok((listener, lock))
 }
 
 pub fn is_terminal_app(app_name: &str) -> bool {
@@ -182,43 +245,99 @@ pub fn is_terminal_app(app_name: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ActiveWindow {
+    pub app_name: Option<String>,
+    pub window_id: Option<String>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_active_window(stdout: &str) -> ActiveWindow {
+    let mut lines = stdout.lines();
+    let app_name = lines
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let pid = lines.next().map(str::trim).filter(|s| !s.is_empty());
+    let win_name = lines.next().map(str::trim).unwrap_or("");
+    let window_id = pid.map(|p| format!("macos:{p}:{win_name}"));
+    ActiveWindow {
+        app_name,
+        window_id,
+    }
+}
+
 #[cfg(target_os = "macos")]
-pub fn active_app_name() -> Option<String> {
+pub fn active_window() -> ActiveWindow {
     let output = Command::new("osascript")
         .args([
             "-e",
-            "tell application \"System Events\" to get name of first application process whose frontmost is true",
+            concat!(
+                "tell application \"System Events\"\n",
+                "  set p to first application process whose frontmost is true\n",
+                "  set appName to name of p\n",
+                "  set pidVal to unix id of p\n",
+                "  set winName to \"\"\n",
+                "  try\n",
+                "    set winName to name of front window of p\n",
+                "  end try\n",
+                "  return appName & linefeed & (pidVal as text) & linefeed & winName\n",
+                "end tell"
+            ),
         ])
         .stderr(Stdio::null())
-        .output()
-        .ok()?;
+        .output();
+    let Ok(output) = output else {
+        return ActiveWindow::default();
+    };
     if !output.status.success() {
-        return None;
+        return ActiveWindow::default();
     }
-    let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if name.is_empty() {
-        None
-    } else {
-        Some(name)
+    parse_macos_active_window(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_hyprctl_active_window(stdout: &str) -> ActiveWindow {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(stdout) else {
+        return ActiveWindow::default();
+    };
+    let Some(obj) = val.as_object() else {
+        return ActiveWindow::default();
+    };
+    if obj.is_empty() {
+        return ActiveWindow {
+            app_name: None,
+            window_id: Some("hypr:none".to_string()),
+        };
+    }
+    let app_name = ["class", "initialClass"].iter().find_map(|key| {
+        obj.get(*key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    });
+    let window_id = obj
+        .get("address")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|addr| format!("hypr:{addr}"));
+    ActiveWindow {
+        app_name,
+        window_id,
     }
 }
 
 #[cfg(any(target_os = "linux", test))]
+#[allow(dead_code)]
 fn parse_hyprctl_active_window_class(stdout: &str) -> Option<String> {
-    let val: serde_json::Value = serde_json::from_str(stdout).ok()?;
-    for key in ["class", "initialClass"] {
-        if let Some(s) = val.get(key).and_then(|v| v.as_str()) {
-            let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-    None
+    parse_hyprctl_active_window(stdout).app_name
 }
 
 #[cfg(target_os = "linux")]
-pub fn active_app_name() -> Option<String> {
+pub fn active_window() -> ActiveWindow {
     let try_cmd = |program: &str, args: &[&str]| -> Option<String> {
         let output = Command::new(program)
             .args(args)
@@ -238,19 +357,61 @@ pub fn active_app_name() -> Option<String> {
 
     if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
         if let Some(json) = try_cmd("hyprctl", &["activewindow", "-j"]) {
-            if let Some(class) = parse_hyprctl_active_window_class(&json) {
-                return Some(class);
+            let parsed = parse_hyprctl_active_window(&json);
+            if parsed.window_id.is_some() || parsed.app_name.is_some() {
+                return parsed;
             }
         }
     }
 
-    try_cmd("kdotool", &["getactivewindow", "getwindowclassname"])
-        .or_else(|| try_cmd("xdotool", &["getactivewindow", "getwindowclassname"]))
+    if let Some(id) = try_cmd("kdotool", &["getactivewindow"]) {
+        let app_name = try_cmd("kdotool", &["getactivewindow", "getwindowclassname"]);
+        return ActiveWindow {
+            app_name,
+            window_id: Some(format!("kde:{id}")),
+        };
+    }
+
+    if let Some(id) = try_cmd("xdotool", &["getactivewindow"]) {
+        let app_name = try_cmd("xdotool", &["getactivewindow", "getwindowclassname"]);
+        return ActiveWindow {
+            app_name,
+            window_id: Some(format!("x11:{id}")),
+        };
+    }
+
+    ActiveWindow::default()
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub fn active_app_name() -> Option<String> {
-    None
+pub fn active_window() -> ActiveWindow {
+    ActiveWindow::default()
+}
+
+fn verify_paste_destination(started: &ActiveWindow, current: &ActiveWindow) -> Result<(), String> {
+    let Some(start_id) = started.window_id.as_deref() else {
+        return Err(
+            "could not confirm destination window before pasting; transcript copied to clipboard instead"
+                .to_string(),
+        );
+    };
+    if start_id == "hypr:none" {
+        return Err(
+            "no active window was focused when dictation started; transcript copied to clipboard instead"
+                .to_string(),
+        );
+    }
+    match current.window_id.as_deref() {
+        Some(curr_id) if curr_id == start_id => Ok(()),
+        Some(_) => Err(
+            "active window changed during dictation; transcript copied to clipboard instead of pasting"
+                .to_string(),
+        ),
+        None => Err(
+            "could not confirm active window before pasting; transcript copied to clipboard instead of pasting"
+                .to_string(),
+        ),
+    }
 }
 
 pub fn play_cue(enabled: bool, start: bool) {
@@ -337,62 +498,262 @@ fn write_stdin_command(program: &str, args: &[&str], data: &[u8]) -> Result<(), 
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ClipboardSnapshot {
+    Empty,
+    Content {
+        mime_type: Option<String>,
+        bytes: Vec<u8>,
+    },
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn pick_wayland_mime_type(types_output: &str) -> Option<String> {
+    let candidates: Vec<&str> = types_output
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty()
+                && !matches!(
+                    *line,
+                    "TARGETS" | "TIMESTAMP" | "SAVE_TARGETS" | "MULTIPLE" | "DELETE"
+                )
+                && !line.starts_with("x-kde-")
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    for preferred in [
+        "image/png",
+        "image/jpeg",
+        "image/webp",
+        "image/gif",
+        "text/html",
+        "text/rtf",
+        "text/plain;charset=utf-8",
+        "text/plain",
+        "UTF8_STRING",
+    ] {
+        if let Some(&found) = candidates
+            .iter()
+            .find(|&&c| c.eq_ignore_ascii_case(preferred))
+        {
+            return Some(found.to_string());
+        }
+    }
+    candidates.first().map(|s| (*s).to_string())
+}
+
 #[cfg(target_os = "macos")]
-pub fn inject_text(text: &str, _app_name: Option<&str>, restore_clipboard: bool) -> Result<(), String> {
+fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    write_stdin_command("pbcopy", &[], text.as_bytes())
+}
+
+#[cfg(target_os = "linux")]
+fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    if is_wayland {
+        write_stdin_command("wl-copy", &[], text.as_bytes())
+    } else {
+        write_stdin_command("xclip", &["-i", "-selection", "clipboard"], text.as_bytes())
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn copy_to_clipboard(_text: &str) -> Result<(), String> {
+    Err("clipboard access is only supported on macOS and Linux".to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn snapshot_clipboard() -> ClipboardSnapshot {
+    let out = Command::new("pbpaste").stderr(Stdio::null()).output();
+    match out {
+        Ok(o) if o.status.success() && !o.stdout.is_empty() => ClipboardSnapshot::Content {
+            mime_type: None,
+            bytes: o.stdout,
+        },
+        _ => ClipboardSnapshot::Empty,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_current_clipboard_text() -> Option<Vec<u8>> {
+    Command::new("pbpaste")
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| out.stdout)
+}
+
+#[cfg(target_os = "macos")]
+fn restore_clipboard_snapshot(snapshot: &ClipboardSnapshot) {
+    match snapshot {
+        ClipboardSnapshot::Empty => {
+            let _ = write_stdin_command("pbcopy", &[], &[]);
+        }
+        ClipboardSnapshot::Content { bytes, .. } => {
+            let _ = write_stdin_command("pbcopy", &[], bytes);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn inject_text(
+    text: &str,
+    _app_name: Option<&str>,
+    restore_clipboard: bool,
+) -> Result<(), String> {
     let previous = if restore_clipboard {
-        Command::new("pbpaste")
+        Some(snapshot_clipboard())
+    } else {
+        None
+    };
+
+    copy_to_clipboard(text)?;
+    thread::sleep(Duration::from_millis(20));
+    macos_native::send_cmd_v();
+
+    if let Some(prev) = previous {
+        thread::sleep(Duration::from_millis(CLIPBOARD_RESTORE_DELAY_MS));
+        if read_current_clipboard_text().as_deref() == Some(text.as_bytes()) {
+            restore_clipboard_snapshot(&prev);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn snapshot_clipboard(is_wayland: bool) -> ClipboardSnapshot {
+    if is_wayland {
+        if let Ok(types_out) = Command::new("wl-paste")
+            .arg("--list-types")
+            .stderr(Stdio::null())
+            .output()
+        {
+            if types_out.status.success() {
+                let types_str = String::from_utf8_lossy(&types_out.stdout);
+                let Some(mime) = pick_wayland_mime_type(&types_str) else {
+                    return ClipboardSnapshot::Empty;
+                };
+                if let Ok(data_out) = Command::new("wl-paste")
+                    .args(["--no-newline", "--type", &mime])
+                    .stderr(Stdio::null())
+                    .output()
+                {
+                    if data_out.status.success() && !data_out.stdout.is_empty() {
+                        return ClipboardSnapshot::Content {
+                            mime_type: Some(mime),
+                            bytes: data_out.stdout,
+                        };
+                    }
+                }
+                return ClipboardSnapshot::Empty;
+            }
+        }
+        match Command::new("wl-paste")
+            .arg("--no-newline")
+            .stderr(Stdio::null())
+            .output()
+        {
+            Ok(out) if out.status.success() && !out.stdout.is_empty() => {
+                ClipboardSnapshot::Content {
+                    mime_type: None,
+                    bytes: out.stdout,
+                }
+            }
+            _ => ClipboardSnapshot::Empty,
+        }
+    } else {
+        match Command::new("xclip")
+            .args(["-o", "-selection", "clipboard"])
+            .stderr(Stdio::null())
+            .output()
+        {
+            Ok(out) if out.status.success() && !out.stdout.is_empty() => {
+                ClipboardSnapshot::Content {
+                    mime_type: None,
+                    bytes: out.stdout,
+                }
+            }
+            _ => ClipboardSnapshot::Empty,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_current_clipboard_text(is_wayland: bool) -> Option<Vec<u8>> {
+    if is_wayland {
+        Command::new("wl-paste")
+            .arg("--no-newline")
             .stderr(Stdio::null())
             .output()
             .ok()
             .filter(|out| out.status.success())
             .map(|out| out.stdout)
     } else {
-        None
-    };
-
-    write_stdin_command("pbcopy", &[], text.as_bytes())?;
-    thread::sleep(Duration::from_millis(20));
-    macos_native::send_cmd_v();
-
-    if let Some(prev_bytes) = previous {
-        thread::sleep(Duration::from_millis(CLIPBOARD_RESTORE_DELAY_MS));
-        let _ = write_stdin_command("pbcopy", &[], &prev_bytes);
+        Command::new("xclip")
+            .args(["-o", "-selection", "clipboard"])
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| out.stdout)
     }
-    Ok(())
 }
 
 #[cfg(target_os = "linux")]
-pub fn inject_text(text: &str, app_name: Option<&str>, restore_clipboard: bool) -> Result<(), String> {
-    let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
-
-    let previous = if restore_clipboard {
-        if is_wayland {
-            Command::new("wl-paste")
-                .arg("--no-newline")
-                .stderr(Stdio::null())
-                .output()
-                .ok()
-                .filter(|out| out.status.success())
-                .map(|out| out.stdout)
-        } else {
-            Command::new("xclip")
-                .args(["-o", "-selection", "clipboard"])
-                .stderr(Stdio::null())
-                .output()
-                .ok()
-                .filter(|out| out.status.success())
-                .map(|out| out.stdout)
+fn restore_clipboard_snapshot(is_wayland: bool, snapshot: &ClipboardSnapshot) {
+    if is_wayland {
+        match snapshot {
+            ClipboardSnapshot::Empty => {
+                let _ = Command::new("wl-copy")
+                    .arg("--clear")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            ClipboardSnapshot::Content {
+                mime_type: Some(mime),
+                bytes,
+            } => {
+                let _ = write_stdin_command("wl-copy", &["--type", mime], bytes);
+            }
+            ClipboardSnapshot::Content {
+                mime_type: None,
+                bytes,
+            } => {
+                let _ = write_stdin_command("wl-copy", &[], bytes);
+            }
         }
+    } else {
+        match snapshot {
+            ClipboardSnapshot::Empty => {
+                let _ = write_stdin_command("xclip", &["-i", "-selection", "clipboard"], &[]);
+            }
+            ClipboardSnapshot::Content { bytes, .. } => {
+                let _ = write_stdin_command("xclip", &["-i", "-selection", "clipboard"], bytes);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn inject_text(
+    text: &str,
+    app_name: Option<&str>,
+    restore_clipboard: bool,
+) -> Result<(), String> {
+    let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let previous = if restore_clipboard {
+        Some(snapshot_clipboard(is_wayland))
     } else {
         None
     };
 
-    if is_wayland {
-        write_stdin_command("wl-copy", &[], text.as_bytes())?;
-    } else {
-        write_stdin_command("xclip", &["-i", "-selection", "clipboard"], text.as_bytes())?;
-    }
-
+    copy_to_clipboard(text)?;
     thread::sleep(Duration::from_millis(20));
 
     let terminal = app_name.map(is_terminal_app).unwrap_or(false);
@@ -413,7 +774,9 @@ pub fn inject_text(text: &str, app_name: Option<&str>, restore_clipboard: bool) 
             true
         } else {
             let wtype_args: &[&str] = if terminal {
-                &["-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl"]
+                &[
+                    "-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl",
+                ]
             } else {
                 &["-M", "ctrl", "-k", "v", "-m", "ctrl"]
             };
@@ -436,50 +799,54 @@ pub fn inject_text(text: &str, app_name: Option<&str>, restore_clipboard: bool) 
             .unwrap_or(false)
     };
 
-    if let Some(prev_bytes) = previous {
-        thread::sleep(Duration::from_millis(CLIPBOARD_RESTORE_DELAY_MS));
-        if is_wayland {
-            let _ = write_stdin_command("wl-copy", &[], &prev_bytes);
-        } else {
-            let _ = write_stdin_command(
-                "xclip",
-                &["-i", "-selection", "clipboard"],
-                &prev_bytes,
-            );
-        }
-    }
-
     if !pasted {
+        // Leave dictated text on the clipboard so the user can paste manually without re-recording.
         return Err(
             "copied transcript to clipboard, but paste tool (ydotool/wtype/xdotool) failed"
                 .to_string(),
         );
     }
+
+    if let Some(prev) = previous {
+        thread::sleep(Duration::from_millis(CLIPBOARD_RESTORE_DELAY_MS));
+        // Respect newer user clipboard edits made while waiting for the paste to settle.
+        if read_current_clipboard_text(is_wayland).as_deref() == Some(text.as_bytes()) {
+            restore_clipboard_snapshot(is_wayland, &prev);
+        }
+    }
     Ok(())
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub fn inject_text(_text: &str, _app_name: Option<&str>, _restore_clipboard: bool) -> Result<(), String> {
+pub fn inject_text(
+    _text: &str,
+    _app_name: Option<&str>,
+    _restore_clipboard: bool,
+) -> Result<(), String> {
     Err("text injection is only supported on macOS and Linux".to_string())
 }
 
 struct ActiveCapture {
     recorder: Recorder,
     started_at: Instant,
-    app_handle: thread::JoinHandle<Option<String>>,
+    window_handle: thread::JoinHandle<ActiveWindow>,
 }
 
 pub struct DictationController {
-    cfg: ClientConfig,
+    fallback_cfg: ClientConfig,
     capture: Mutex<Option<ActiveCapture>>,
 }
 
 impl DictationController {
     pub fn new(cfg: ClientConfig) -> Self {
         Self {
-            cfg,
+            fallback_cfg: cfg,
             capture: Mutex::new(None),
         }
+    }
+
+    fn current_config(&self) -> Result<ClientConfig, String> {
+        ClientConfig::load()
     }
 
     pub fn is_recording(&self) -> bool {
@@ -497,14 +864,17 @@ impl DictationController {
         if guard.is_some() {
             return Ok(());
         }
+        let cfg = self
+            .current_config()
+            .unwrap_or_else(|_| self.fallback_cfg.clone());
         let recorder = Recorder::start()?;
-        let app_handle = thread::spawn(active_app_name);
+        let window_handle = thread::spawn(active_window);
         *guard = Some(ActiveCapture {
             recorder,
             started_at: Instant::now(),
-            app_handle,
+            window_handle,
         });
-        play_cue(self.cfg.sound_cues, true);
+        play_cue(cfg.sound_cues, true);
         Ok(())
     }
 
@@ -533,7 +903,7 @@ impl DictationController {
             thread::sleep(Duration::from_millis(RELEASE_TAIL_MS));
         }
         let captured = active.recorder.stop()?;
-        let app_name = active.app_handle.join().ok().flatten();
+        let started_window = active.window_handle.join().unwrap_or_default();
 
         if elapsed_ms < MIN_RECORDING_MS || captured.wav_bytes.len() <= 44 + 4_000 {
             return Ok(None);
@@ -547,22 +917,37 @@ impl DictationController {
             return Ok(None);
         }
 
-        play_cue(self.cfg.sound_cues, false);
+        let cfg = self.current_config()?;
+        play_cue(cfg.sound_cues, false);
 
         let started_req = Instant::now();
         let opts = DictateOptions {
-            style: self.cfg.default_style.clone(),
-            app_name: app_name.clone(),
-            emphasis: self.cfg.emphasis,
-            preserve_terms: self.cfg.preserve_terms.clone(),
+            style: cfg.default_style.clone(),
+            app_name: started_window.app_name.clone(),
+            emphasis: cfg.emphasis,
+            preserve_terms: cfg.preserve_terms.clone(),
         };
-        let resp = api::dictate_wav(&self.cfg, &captured.wav_bytes, &opts)?;
+        let resp = api::dictate_wav(&cfg, &captured.wav_bytes, &opts)?;
         let text = resp.text.trim().to_string();
         if text.is_empty() {
             return Ok(None);
         }
 
-        inject_text(&text, app_name.as_deref(), self.cfg.restore_clipboard)?;
+        let current_window = active_window();
+        if let Err(reason) = verify_paste_destination(&started_window, &current_window) {
+            if let Err(clip_err) = copy_to_clipboard(&text) {
+                return Err(format!(
+                    "{reason} (also failed copying to clipboard: {clip_err})"
+                ));
+            }
+            return Err(reason);
+        }
+
+        inject_text(
+            &text,
+            started_window.app_name.as_deref(),
+            cfg.restore_clipboard,
+        )?;
         let stressed_count = resp
             .prosody
             .as_ref()
@@ -578,7 +963,7 @@ impl DictationController {
             "dictated {} chars in {} ms (app={}, style={}, stressed_count={}, q_prob={})",
             text.chars().count(),
             started_req.elapsed().as_millis(),
-            app_name.as_deref().unwrap_or("unknown"),
+            started_window.app_name.as_deref().unwrap_or("unknown"),
             resp.style.as_deref().unwrap_or("default"),
             stressed_count,
             q_prob,
@@ -587,33 +972,44 @@ impl DictationController {
     }
 }
 
-pub fn send_daemon_command(cmd: &str) -> Result<String, String> {
-    let path = socket_path();
-    let mut stream = UnixStream::connect(&path).map_err(|err| {
+fn daemon_read_timeout(cmd: &str) -> Duration {
+    match cmd.trim() {
+        "stop" | "toggle" => Duration::from_secs(DAEMON_DICTATE_TIMEOUT_SECS),
+        _ => Duration::from_secs(DAEMON_CONTROL_TIMEOUT_SECS),
+    }
+}
+
+fn send_daemon_command_at(path: &Path, cmd: &str) -> Result<String, String> {
+    let mut stream = UnixStream::connect(path).map_err(|err| {
         format!(
             "untyped daemon is not running at {} ({err}); start it with `untyped daemon`",
             path.display()
         )
     })?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(35)));
-    writeln!(stream, "{cmd}")
-        .map_err(|err| format!("failed sending command to daemon: {err}"))?;
-    let mut reader = BufReader::new(stream);
+    let _ = stream.set_read_timeout(Some(daemon_read_timeout(cmd)));
+    writeln!(stream, "{cmd}").map_err(|err| format!("failed sending command to daemon: {err}"))?;
     let mut reply = String::new();
-    reader
-        .read_line(&mut reply)
+    (&stream)
+        .take(MAX_DAEMON_REPLY_BYTES)
+        .read_to_string(&mut reply)
         .map_err(|err| format!("failed reading daemon reply: {err}"))?;
-    let trimmed = reply.trim().to_string();
+    let trimmed = reply.trim_end_matches(['\r', '\n']);
     if let Some(err_msg) = trimmed.strip_prefix("ERR ") {
         Err(err_msg.to_string())
     } else {
-        Ok(trimmed.strip_prefix("OK ").unwrap_or(&trimmed).to_string())
+        Ok(trimmed.strip_prefix("OK ").unwrap_or(trimmed).to_string())
     }
 }
 
-fn spawn_socket_server(controller: Arc<DictationController>) -> Result<thread::JoinHandle<()>, String> {
+pub fn send_daemon_command(cmd: &str) -> Result<String, String> {
+    send_daemon_command_at(&socket_path(), cmd)
+}
+
+fn spawn_socket_server(
+    controller: Arc<DictationController>,
+) -> Result<(thread::JoinHandle<()>, DaemonLock), String> {
     let path = socket_path();
-    let listener = bind_private_socket(&path)?;
+    let (listener, lock) = bind_private_socket(&path)?;
 
     let handle = thread::spawn(move || {
         for incoming in listener.incoming() {
@@ -661,10 +1057,14 @@ fn spawn_socket_server(controller: Arc<DictationController>) -> Result<thread::J
                     "OK cancelled".to_string()
                 }
                 "status" => {
-                    if controller.is_recording() {
-                        "OK recording".to_string()
+                    let state = if controller.is_recording() {
+                        "recording"
                     } else {
-                        "OK ready".to_string()
+                        "ready"
+                    };
+                    match controller.current_config() {
+                        Ok(cfg) => format!("OK {state} (gateway={})", cfg.gateway_url),
+                        Err(err) => format!("OK {state} (config error: {err})"),
                     }
                 }
                 other => format!("ERR unknown command: {other}"),
@@ -672,12 +1072,12 @@ fn spawn_socket_server(controller: Arc<DictationController>) -> Result<thread::J
             let _ = writeln!(stream, "{reply}");
         }
     });
-    Ok(handle)
+    Ok((handle, lock))
 }
 
 pub fn run_daemon(cfg: ClientConfig, debug_keys: bool) -> Result<(), String> {
     let controller = Arc::new(DictationController::new(cfg.clone()));
-    let sock_handle = spawn_socket_server(Arc::clone(&controller))?;
+    let (sock_handle, _lock) = spawn_socket_server(Arc::clone(&controller))?;
     eprintln!(
         "untyped daemon ready (socket={}, gateway={})",
         socket_path().display(),
@@ -987,11 +1387,15 @@ mod tests {
 
     #[test]
     fn binds_control_socket_with_owner_only_permissions() {
-        let dir = PathBuf::from(format!("/tmp/vf-t-{}-{}", std::process::id(), current_uid()));
+        let dir = PathBuf::from(format!(
+            "/tmp/vf-t-{}-{}",
+            std::process::id(),
+            current_uid()
+        ));
         let _ = fs::remove_dir_all(&dir);
         let sock = dir.join("untyped.sock");
 
-        let listener = bind_private_socket(&sock).expect("bind private socket");
+        let (listener, lock) = bind_private_socket(&sock).expect("bind private socket");
         let dir_mode = fs::symlink_metadata(&dir)
             .expect("dir metadata")
             .permissions()
@@ -1006,7 +1410,283 @@ mod tests {
         assert_eq!(sock_mode, 0o600);
 
         drop(listener);
+        drop(lock);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_second_daemon_and_recovers_after_stale_socket() {
+        let dir = PathBuf::from(format!(
+            "/tmp/vf-lock-{}-{}",
+            std::process::id(),
+            current_uid()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let sock = dir.join("untyped.sock");
+
+        let (listener, lock) = bind_private_socket(&sock).expect("first daemon binds");
+
+        // Second daemon start must fail without unlinking or replacing the active socket.
+        let err = bind_private_socket(&sock).expect_err("second daemon must fail");
+        assert!(err.contains("already running"));
+        assert!(UnixStream::connect(&sock).is_ok());
+
+        // Simulate a crash: listener and lock drop while the stale socket file remains on disk.
+        drop(listener);
+        drop(lock);
+        assert!(fs::symlink_metadata(&sock).is_ok());
+
+        let (recovered_listener, recovered_lock) =
+            bind_private_socket(&sock).expect("daemon must recover from stale socket");
+        assert!(UnixStream::connect(&sock).is_ok());
+
+        drop(recovered_listener);
+        drop(recovered_lock);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn socket_round_trip_preserves_multiline_transcripts_and_errors() {
+        let dir = PathBuf::from(format!(
+            "/tmp/vf-ml-{}-{}",
+            std::process::id(),
+            current_uid()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let sock = dir.join("untyped.sock");
+        let (listener, _lock) = bind_private_socket(&sock).expect("bind test socket");
+
+        let server = thread::spawn(move || {
+            for reply in [
+                "OK First paragraph.\n\nSecond paragraph.\nThird line",
+                "ERR line one error\nline two detail",
+            ] {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut req = String::new();
+                let mut reader = BufReader::new(&stream);
+                let _ = reader.read_line(&mut req);
+                let _ = writeln!(stream, "{reply}");
+            }
+        });
+
+        let ok = send_daemon_command_at(&sock, "stop").expect("multiline ok");
+        assert_eq!(ok, "First paragraph.\n\nSecond paragraph.\nThird line");
+
+        let err = send_daemon_command_at(&sock, "stop").expect_err("multiline err");
+        assert_eq!(err, "line one error\nline two detail");
+
+        server.join().expect("server thread");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_timeouts_match_dictation_window() {
+        assert!(daemon_read_timeout("stop") > api::DICTATE_HTTP_TIMEOUT);
+        assert!(daemon_read_timeout("toggle") > api::DICTATE_HTTP_TIMEOUT);
+        assert!(daemon_read_timeout("status") <= Duration::from_secs(10));
+    }
+
+    #[test]
+    fn verifies_paste_destination_across_window_and_focus_changes() {
+        let win_a = parse_hyprctl_active_window(
+            r#"{"address":"0x111","class":"Slack","initialClass":"Slack"}"#,
+        );
+        let win_a_same = parse_hyprctl_active_window(
+            r#"{"address":"0x111","class":"Slack","initialClass":"Slack"}"#,
+        );
+        let win_b_same_app = parse_hyprctl_active_window(
+            r#"{"address":"0x222","class":"Slack","initialClass":"Slack"}"#,
+        );
+        let terminal =
+            parse_hyprctl_active_window(r#"{"address":"0x333","class":"com.mitchellh.ghostty"}"#);
+        let empty = parse_hyprctl_active_window("{}");
+        let unknown = ActiveWindow::default();
+
+        assert!(verify_paste_destination(&win_a, &win_a_same).is_ok());
+        assert!(verify_paste_destination(&win_a, &win_b_same_app).is_err());
+        assert!(verify_paste_destination(&win_a, &terminal).is_err());
+        assert!(verify_paste_destination(&win_a, &empty).is_err());
+        assert!(verify_paste_destination(&win_a, &unknown).is_err());
+        assert!(verify_paste_destination(&unknown, &unknown).is_err());
+        assert!(verify_paste_destination(&empty, &empty).is_err());
+    }
+
+    #[test]
+    fn parses_macos_active_window_output() {
+        let parsed = parse_macos_active_window("Slack\n4242\n#general - Workspace\n");
+        assert_eq!(parsed.app_name.as_deref(), Some("Slack"));
+        assert_eq!(
+            parsed.window_id.as_deref(),
+            Some("macos:4242:#general - Workspace")
+        );
+    }
+
+    #[test]
+    fn picks_wayland_mime_type_preserving_non_text_clipboards() {
+        assert_eq!(
+            pick_wayland_mime_type("TARGETS\nimage/png\ntext/plain\n"),
+            Some("image/png".to_string())
+        );
+        assert_eq!(
+            pick_wayland_mime_type("text/html\ntext/plain;charset=utf-8\n"),
+            Some("text/html".to_string())
+        );
+        assert_eq!(
+            pick_wayland_mime_type("TARGETS\nx-kde-passwordManagerHint\n"),
+            None
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inject_text_preserves_empty_text_binary_and_failed_paste_clipboards() {
+        use std::os::unix::fs::PermissionsExt;
+
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = ENV_LOCK.lock().expect("env lock");
+
+        let root = PathBuf::from(format!(
+            "/tmp/vf-clip-{}-{}",
+            std::process::id(),
+            current_uid()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let bin_dir = root.join("bin");
+        let state_dir = root.join("state");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+        fs::create_dir_all(&state_dir).expect("state dir");
+
+        let write_script = |name: &str, body: &str| {
+            let path = bin_dir.join(name);
+            fs::write(&path, body).expect("write script");
+            fs::set_permissions(&path, Permissions::from_mode(0o755)).expect("chmod");
+        };
+
+        let state_str = state_dir.display().to_string();
+        write_script(
+            "wl-paste",
+            &format!(
+                r#"#!/bin/sh
+STATE="{state_str}"
+if [ "$1" = "--list-types" ]; then
+  [ -f "$STATE/mime" ] || exit 1
+  cat "$STATE/mime"
+  exit 0
+fi
+[ -f "$STATE/data" ] || exit 1
+cat "$STATE/data"
+"#
+            ),
+        );
+        write_script(
+            "wl-copy",
+            &format!(
+                r#"#!/bin/sh
+STATE="{state_str}"
+if [ "$1" = "--clear" ]; then
+  rm -f "$STATE/data" "$STATE/mime"
+  exit 0
+fi
+MIME="text/plain;charset=utf-8"
+if [ "$1" = "--type" ]; then
+  MIME="$2"
+fi
+cat > "$STATE/data"
+printf '%s\n' "$MIME" > "$STATE/mime"
+"#
+            ),
+        );
+        write_script(
+            "ydotool",
+            &format!(
+                r#"#!/bin/sh
+STATE="{state_str}"
+if [ -f "$STATE/fail_paste" ]; then
+  exit 1
+fi
+if [ -f "$STATE/user_copy_during_paste" ]; then
+  printf 'user-new-copy' > "$STATE/data"
+  printf 'text/plain;charset=utf-8\n' > "$STATE/mime"
+fi
+exit 0
+"#
+            ),
+        );
+        write_script(
+            "wtype",
+            &format!(
+                r#"#!/bin/sh
+STATE="{state_str}"
+[ ! -f "$STATE/fail_paste" ]
+"#
+            ),
+        );
+
+        let orig_path = std::env::var_os("PATH");
+        let orig_wayland = std::env::var_os("WAYLAND_DISPLAY");
+        let new_path = format!(
+            "{}:{}",
+            bin_dir.display(),
+            orig_path
+                .as_deref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        );
+        std::env::set_var("PATH", &new_path);
+        std::env::set_var("WAYLAND_DISPLAY", "wayland-test");
+
+        // 1. Empty clipboard must be cleared after paste (no lingering dictated text).
+        inject_text("secret dictation", Some("Notes"), true).expect("empty clipboard paste");
+        assert!(!state_dir.join("data").exists());
+
+        // 2. Binary PNG clipboard must be restored with its MIME type.
+        let png_bytes = b"\x89PNG\r\n\x1a\nfake-image-bytes";
+        fs::write(state_dir.join("data"), png_bytes).expect("write png");
+        fs::write(state_dir.join("mime"), "image/png\n").expect("write mime");
+        inject_text("hello world", Some("Notes"), true).expect("binary clipboard paste");
+        assert_eq!(
+            fs::read(state_dir.join("data")).expect("png data"),
+            png_bytes
+        );
+        assert_eq!(
+            fs::read_to_string(state_dir.join("mime"))
+                .expect("png mime")
+                .trim(),
+            "image/png"
+        );
+
+        // 3. User copy during paste wait must not be overwritten by old clipboard.
+        fs::write(state_dir.join("data"), b"old clipboard").expect("old clip");
+        fs::write(state_dir.join("mime"), "text/plain;charset=utf-8\n").expect("mime");
+        fs::write(state_dir.join("user_copy_during_paste"), b"1").expect("flag");
+        inject_text("dictated text", Some("Notes"), true).expect("user copy paste");
+        assert_eq!(
+            fs::read_to_string(state_dir.join("data")).expect("kept user copy"),
+            "user-new-copy"
+        );
+        let _ = fs::remove_file(state_dir.join("user_copy_during_paste"));
+
+        // 4. Failed paste must NOT restore old clipboard over the transcript.
+        fs::write(state_dir.join("data"), b"previous text").expect("prev text");
+        fs::write(state_dir.join("mime"), "text/plain;charset=utf-8\n").expect("mime");
+        fs::write(state_dir.join("fail_paste"), b"1").expect("fail flag");
+        let err = inject_text("recoverable transcript", Some("Notes"), true)
+            .expect_err("failed paste must return error");
+        assert!(err.contains("copied transcript to clipboard"));
+        assert_eq!(
+            fs::read_to_string(state_dir.join("data")).expect("transcript preserved"),
+            "recoverable transcript"
+        );
+
+        match orig_path {
+            Some(p) => std::env::set_var("PATH", p),
+            None => std::env::remove_var("PATH"),
+        }
+        match orig_wayland {
+            Some(w) => std::env::set_var("WAYLAND_DISPLAY", w),
+            None => std::env::remove_var("WAYLAND_DISPLAY"),
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

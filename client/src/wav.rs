@@ -1,6 +1,8 @@
-/// Pure-Rust 16 kHz mono PCM16 WAV encoder with windowed-sinc anti-aliasing resampling.
+//! Pure-Rust 16 kHz mono PCM16 WAV encoder with windowed-sinc anti-aliasing resampling.
 
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
+/// Maximum audio upload size (25 MiB), matching the gateway default `MAX_AUDIO_BYTES`.
+pub const MAX_AUDIO_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
 /// -72.2 dBFS peak threshold catches hardware/TCC-muted digital zeros without clipping quiet speech.
 pub const SILENCE_PEAK_THRESHOLD: u16 = 8;
 
@@ -190,11 +192,77 @@ pub fn wav_pcm16_peak(bytes: &[u8]) -> Option<u16> {
     }
     let pcm = data_slice?;
     let mut peak: u16 = 0;
-    for chunk in pcm.chunks_exact(2) {
-        let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
+    for &chunk in pcm.as_chunks::<2>().0 {
+        let sample = i16::from_le_bytes(chunk);
         peak = peak.max(sample.unsigned_abs());
     }
     Some(peak)
+}
+
+/// Validate that a local file buffer is a non-empty, bounded RIFF/WAVE audio file
+/// before sending it to the dictation gateway.
+pub fn validate_wav_upload(bytes: &[u8], max_bytes: usize) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Err("audio file is empty".to_string());
+    }
+    if bytes.len() > max_bytes {
+        return Err(format!(
+            "audio file is too large ({} bytes; maximum supported size is {} bytes)",
+            bytes.len(),
+            max_bytes
+        ));
+    }
+    if bytes.len() <= 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("unsupported audio file: expected a RIFF/WAVE (.wav) file".to_string());
+    }
+
+    let mut has_valid_fmt = false;
+    let mut data_len: usize = 0;
+    let mut pos = 12;
+    while pos + 8 <= bytes.len() {
+        let chunk_id = &bytes[pos..pos + 4];
+        let chunk_size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        pos += 8;
+        if chunk_id == b"fmt " {
+            if chunk_size >= 16 && pos + 16 <= bytes.len() {
+                let channels = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]);
+                let sample_rate = u32::from_le_bytes([
+                    bytes[pos + 4],
+                    bytes[pos + 5],
+                    bytes[pos + 6],
+                    bytes[pos + 7],
+                ]);
+                let bits_per_sample = u16::from_le_bytes([bytes[pos + 14], bytes[pos + 15]]);
+                has_valid_fmt = channels > 0 && sample_rate > 0 && bits_per_sample > 0;
+            }
+        } else if chunk_id == b"data" {
+            let available = bytes.len().saturating_sub(pos);
+            let declared = if chunk_size == u32::MAX as usize {
+                available
+            } else {
+                chunk_size.min(available)
+            };
+            data_len = data_len.saturating_add(declared);
+        }
+        let padded = chunk_size.saturating_add(chunk_size % 2);
+        match pos.checked_add(padded) {
+            Some(next) => pos = next,
+            None => break,
+        }
+    }
+
+    if !has_valid_fmt {
+        return Err("unsupported audio file: missing valid WAV format header".to_string());
+    }
+    if data_len == 0 {
+        return Err("audio file contains no audio samples".to_string());
+    }
+    Ok(())
 }
 
 /// Return true when a PCM16 WAV buffer is digital silence (at or below SILENCE_PEAK_THRESHOLD).
@@ -268,5 +336,26 @@ mod tests {
 
         assert_eq!(wav_pcm16_peak(b"not a wav"), None);
         assert!(!is_silent_wav(b"not a wav"));
+    }
+
+    #[test]
+    fn validates_wav_uploads_before_sending() {
+        let valid = encode_pcm16_samples_as_wav(&[0, 50, -120, 10], TARGET_SAMPLE_RATE);
+        assert!(validate_wav_upload(&valid, MAX_AUDIO_UPLOAD_BYTES).is_ok());
+
+        let err = validate_wav_upload(&[], MAX_AUDIO_UPLOAD_BYTES).expect_err("empty must fail");
+        assert!(err.contains("empty"));
+
+        let err = validate_wav_upload(b"-----BEGIN PRIVATE KEY-----", MAX_AUDIO_UPLOAD_BYTES)
+            .expect_err("non-wav must fail");
+        assert!(err.contains("RIFF/WAVE"));
+
+        let header_only = wrap_pcm16_bytes_as_wav(&[], TARGET_SAMPLE_RATE);
+        let err = validate_wav_upload(&header_only, MAX_AUDIO_UPLOAD_BYTES)
+            .expect_err("header-only wav must fail");
+        assert!(err.contains("RIFF/WAVE") || err.contains("no audio"));
+
+        let err = validate_wav_upload(&valid, valid.len() - 1).expect_err("oversized must fail");
+        assert!(err.contains("too large"));
     }
 }
