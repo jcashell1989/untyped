@@ -104,7 +104,8 @@ Or in KDE Global Shortcuts (**System Settings → Keyboard → Shortcuts → Add
 - **`gateway ... [not ready (online, transcription service unavailable)]`:** the gateway is reachable, but its upstream `whisper-server` is stopped or still loading its model.
 - **`skipping upload: captured audio is silent` (in daemon stderr/logs):** check the active microphone, hardware mute, or macOS Microphone TCC permission.
 - **`active window changed during dictation` or `could not confirm destination window`:** Untyped refused to paste into an uncertain/changed window and left your transcript on the clipboard so you can press `Cmd+V` / `Ctrl+V` manually. On KDE Wayland, install `kdotool`; on macOS, ensure a normal application window is focused when starting dictation.
-- **`copied transcript to clipboard, but paste tool failed`:** `ydotool`/`wtype` (Wayland) or `xdotool` (X11) failed; your transcript remains on the clipboard for manual paste.
+- **`paste tool (ydotool/wtype/xdotool) failed; transcript copied to clipboard instead`:** `ydotool`/`wtype` (Wayland) or `xdotool` (X11) failed; your transcript remains on the clipboard for manual paste (if copying to the clipboard also failed, the error reports both failures).
+- **`paste delivery was not confirmed ...; transcript copied to clipboard instead`:** the target app did not read the clipboard within 10 s, so Untyped skipped restoring the previous clipboard and left your transcript on the clipboard. If you run an aggressive clipboard manager or very slow remote apps and want to disable automatic clipboard restoration, set `"restore_clipboard": false` in `config.json`.
 
 ## Useful CLI Commands
 

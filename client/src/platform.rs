@@ -254,6 +254,20 @@ pub fn is_terminal_app(app_name: &str) -> bool {
 pub struct ActiveWindow {
     pub app_name: Option<String>,
     pub window_id: Option<String>,
+    #[cfg(target_os = "macos")]
+    ax_window: Option<macos_native::AxWindowRef>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl ActiveWindow {
+    fn from_parts(app_name: Option<String>, window_id: Option<String>) -> Self {
+        Self {
+            app_name,
+            window_id,
+            #[cfg(target_os = "macos")]
+            ax_window: None,
+        }
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -270,11 +284,6 @@ pub fn active_window() -> ActiveWindow {
     macos_native::focused_window()
 }
 
-#[cfg(target_os = "macos")]
-fn active_window_id_only() -> Option<String> {
-    macos_native::focused_window().window_id
-}
-
 #[cfg(any(target_os = "linux", test))]
 fn parse_hyprctl_active_window(stdout: &str) -> ActiveWindow {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(stdout) else {
@@ -284,10 +293,7 @@ fn parse_hyprctl_active_window(stdout: &str) -> ActiveWindow {
         return ActiveWindow::default();
     };
     if obj.is_empty() {
-        return ActiveWindow {
-            app_name: None,
-            window_id: Some("hypr:none".to_string()),
-        };
+        return ActiveWindow::from_parts(None, Some("hypr:none".to_string()));
     }
     let app_name = ["class", "initialClass"].iter().find_map(|key| {
         obj.get(*key)
@@ -302,10 +308,7 @@ fn parse_hyprctl_active_window(stdout: &str) -> ActiveWindow {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|addr| format!("hypr:{addr}"));
-    ActiveWindow {
-        app_name,
-        window_id,
-    }
+    ActiveWindow::from_parts(app_name, window_id)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -411,27 +414,41 @@ fn verify_paste_destination_id(
     current_id: Option<&str>,
 ) -> Result<(), String> {
     let Some(start_id) = started.window_id.as_deref() else {
-        return Err(
-            "could not confirm destination window before pasting; transcript copied to clipboard instead"
-                .to_string(),
-        );
+        return Err("could not confirm destination window before pasting".to_string());
     };
     if start_id == "hypr:none" {
-        return Err(
-            "no active window was focused when dictation started; transcript copied to clipboard instead"
-                .to_string(),
-        );
+        return Err("no active window was focused when dictation started".to_string());
     }
     match current_id {
         Some(curr_id) if curr_id == start_id => Ok(()),
-        Some(_) => Err(
-            "active window changed during dictation; transcript copied to clipboard instead of pasting"
-                .to_string(),
-        ),
-        None => Err(
-            "could not confirm active window before pasting; transcript copied to clipboard instead of pasting"
-                .to_string(),
-        ),
+        Some(_) => Err("active window changed during dictation".to_string()),
+        None => Err("could not confirm active window before pasting".to_string()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn verify_paste_destination_current(started: &ActiveWindow) -> Result<(), String> {
+    let current = active_window();
+    verify_paste_destination_id(started, current.window_id.as_deref())?;
+    match (&started.ax_window, &current.ax_window) {
+        (Some(start_ax), Some(curr_ax)) if start_ax == curr_ax => Ok(()),
+        (Some(_), Some(_)) => Err("active window changed during dictation".to_string()),
+        _ => Err("could not confirm active window before pasting".to_string()),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn verify_paste_destination_current(started: &ActiveWindow) -> Result<(), String> {
+    let current_id = active_window_id_only();
+    verify_paste_destination_id(started, current_id.as_deref())
+}
+
+fn format_recovery_error(reason: &str, recovery: Result<(), String>) -> String {
+    match recovery {
+        Ok(()) => format!("{reason}; transcript copied to clipboard instead"),
+        Err(clip_err) => {
+            format!("{reason}; also failed copying transcript to clipboard ({clip_err})")
+        }
     }
 }
 
@@ -608,13 +625,15 @@ pub fn inject_text(
     thread::sleep(Duration::from_millis(20));
 
     if let Some(started) = expected_window {
-        let current_id = active_window_id_only();
-        verify_paste_destination_id(started, current_id.as_deref())?;
+        if let Err(reason) = verify_paste_destination_current(started) {
+            return Err(format_recovery_error(&reason, Ok(())));
+        }
     }
 
     if let Err(err) = macos_native::send_cmd_v() {
-        return Err(format!(
-            "copied transcript to clipboard, but macOS Cmd+V paste failed: {err}"
+        return Err(format_recovery_error(
+            &format!("macOS Cmd+V paste failed: {err}"),
+            Ok(()),
         ));
     }
 
@@ -814,12 +833,15 @@ fn spawn_paste_once_clipboard(is_wayland: bool, text: &str) -> Result<std::proce
 }
 
 #[cfg(target_os = "linux")]
-fn ensure_persistent_recovery_clipboard(paste_once: &mut Option<std::process::Child>, text: &str) {
+fn ensure_persistent_recovery_clipboard(
+    paste_once: &mut Option<std::process::Child>,
+    text: &str,
+) -> Result<(), String> {
     if let Some(mut child) = paste_once.take() {
         let _ = child.kill();
         let _ = child.wait();
     }
-    let _ = copy_to_clipboard(text);
+    copy_to_clipboard(text)
 }
 
 #[cfg(target_os = "linux")]
@@ -827,6 +849,23 @@ pub fn inject_text(
     text: &str,
     expected_window: Option<&ActiveWindow>,
     restore_clipboard: bool,
+) -> Result<(), String> {
+    inject_text_with_timeouts(
+        text,
+        expected_window,
+        restore_clipboard,
+        PASTE_DELIVERY_WAIT_TIMEOUT_MS,
+        FALLBACK_CLIPBOARD_RESTORE_DELAY_MS,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn inject_text_with_timeouts(
+    text: &str,
+    expected_window: Option<&ActiveWindow>,
+    restore_clipboard: bool,
+    paste_delivery_timeout_ms: u64,
+    fallback_restore_delay_ms: u64,
 ) -> Result<(), String> {
     let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
     let previous = if restore_clipboard {
@@ -866,10 +905,9 @@ pub fn inject_text(
     // Re-verify destination focus immediately before triggering the paste shortcut
     // using a single atomic window-ID query.
     if let Some(started) = expected_window {
-        let current_id = active_window_id_only();
-        if let Err(reason) = verify_paste_destination_id(started, current_id.as_deref()) {
-            ensure_persistent_recovery_clipboard(&mut paste_once_child, text);
-            return Err(reason);
+        if let Err(reason) = verify_paste_destination_current(started) {
+            let recovery = ensure_persistent_recovery_clipboard(&mut paste_once_child, text);
+            return Err(format_recovery_error(&reason, recovery));
         }
     }
 
@@ -893,10 +931,10 @@ pub fn inject_text(
         } else {
             // Re-verify focus again right before trying the fallback paste tool.
             if let Some(started) = expected_window {
-                let current_id = active_window_id_only();
-                if let Err(reason) = verify_paste_destination_id(started, current_id.as_deref()) {
-                    ensure_persistent_recovery_clipboard(&mut paste_once_child, text);
-                    return Err(reason);
+                if let Err(reason) = verify_paste_destination_current(started) {
+                    let recovery =
+                        ensure_persistent_recovery_clipboard(&mut paste_once_child, text);
+                    return Err(format_recovery_error(&reason, recovery));
                 }
             }
             let wtype_args: &[&str] = if terminal {
@@ -927,36 +965,50 @@ pub fn inject_text(
 
     if !pasted {
         // Leave dictated text persistently on the clipboard so the user can paste manually.
-        ensure_persistent_recovery_clipboard(&mut paste_once_child, text);
-        return Err(
-            "copied transcript to clipboard, but paste tool (ydotool/wtype/xdotool) failed"
-                .to_string(),
-        );
+        let recovery = ensure_persistent_recovery_clipboard(&mut paste_once_child, text);
+        return Err(format_recovery_error(
+            "paste tool (ydotool/wtype/xdotool) failed",
+            recovery,
+        ));
     }
 
     if let Some(prev) = previous {
         if blocking_delivery {
             if let Some(mut child) = paste_once_child.take() {
-                let deadline =
-                    Instant::now() + Duration::from_millis(PASTE_DELIVERY_WAIT_TIMEOUT_MS);
+                let deadline = Instant::now() + Duration::from_millis(paste_delivery_timeout_ms);
+                let mut delivery_error: Option<String> = None;
                 let mut delivered = false;
                 while Instant::now() < deadline {
                     match child.try_wait() {
-                        Ok(Some(_)) => {
+                        Ok(Some(status)) if status.success() => {
                             delivered = true;
                             break;
                         }
+                        Ok(Some(status)) => {
+                            delivery_error = Some(format!(
+                                "clipboard delivery helper exited unexpectedly ({status})"
+                            ));
+                            break;
+                        }
                         Ok(None) => thread::sleep(Duration::from_millis(20)),
-                        Err(_) => break,
+                        Err(err) => {
+                            delivery_error =
+                                Some(format!("failed monitoring clipboard delivery ({err})"));
+                            break;
+                        }
                     }
                 }
                 if !delivered {
                     let _ = child.kill();
                     let _ = child.wait();
-                    eprintln!(
-                        "warning: paste target did not read clipboard within {} ms; restoring previous clipboard",
-                        PASTE_DELIVERY_WAIT_TIMEOUT_MS
-                    );
+                    let reason = delivery_error.unwrap_or_else(|| {
+                        format!(
+                            "paste delivery was not confirmed within {paste_delivery_timeout_ms} ms"
+                        )
+                    });
+                    // Do NOT restore previous clipboard over an unconfirmed paste; keep transcript
+                    // persistently available so a slow destination or manual paste still receives it.
+                    return Err(format_recovery_error(&reason, copy_to_clipboard(text)));
                 }
             }
             // After `--paste-once` exits, the clipboard is empty unless a user copied something new.
@@ -971,7 +1023,7 @@ pub fn inject_text(
                 }
             }
         } else {
-            thread::sleep(Duration::from_millis(FALLBACK_CLIPBOARD_RESTORE_DELAY_MS));
+            thread::sleep(Duration::from_millis(fallback_restore_delay_ms));
             // Respect newer user clipboard edits made while waiting for the paste to settle.
             if read_current_clipboard_text(is_wayland).as_deref() == Some(text.as_bytes()) {
                 if let Err(err) = restore_clipboard_snapshot(is_wayland, &prev) {
@@ -1100,14 +1152,8 @@ impl DictationController {
             return Ok(None);
         }
 
-        let current_id = active_window_id_only();
-        if let Err(reason) = verify_paste_destination_id(&started_window, current_id.as_deref()) {
-            if let Err(clip_err) = copy_to_clipboard(&text) {
-                return Err(format!(
-                    "{reason} (also failed copying to clipboard: {clip_err})"
-                ));
-            }
-            return Err(reason);
+        if let Err(reason) = verify_paste_destination_current(&started_window) {
+            return Err(format_recovery_error(&reason, copy_to_clipboard(&text)));
         }
 
         inject_text(&text, Some(&started_window), cfg.restore_clipboard)?;
@@ -1357,6 +1403,8 @@ mod macos_native {
     extern "C" {
         static kCFRunLoopCommonModes: *const c_void;
         fn CFHash(cf: *const c_void) -> usize;
+        fn CFRetain(cf: *const c_void) -> *const c_void;
+        fn CFEqual(cf1: *const c_void, cf2: *const c_void) -> bool;
         fn CFStringCreateWithCString(
             alloc: *const c_void,
             c_str: *const c_char,
@@ -1377,6 +1425,54 @@ mod macos_native {
         fn CFRunLoopAddSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
         fn CFRunLoopRun();
         fn CFRelease(cf: *mut c_void);
+    }
+
+    pub struct AxWindowRef(*mut c_void);
+
+    // Safety: CoreFoundation `AXUIElementRef` handles are reference-counted immutable
+    // references that may be retained, compared with `CFEqual`, and released across threads.
+    unsafe impl Send for AxWindowRef {}
+    unsafe impl Sync for AxWindowRef {}
+
+    impl AxWindowRef {
+        unsafe fn from_owned(ptr: *mut c_void) -> Option<Self> {
+            if ptr.is_null() {
+                None
+            } else {
+                Some(Self(ptr))
+            }
+        }
+    }
+
+    impl Clone for AxWindowRef {
+        fn clone(&self) -> Self {
+            unsafe {
+                let _ = CFRetain(self.0 as *const c_void);
+            }
+            Self(self.0)
+        }
+    }
+
+    impl PartialEq for AxWindowRef {
+        fn eq(&self, other: &Self) -> bool {
+            unsafe { CFEqual(self.0 as *const c_void, other.0 as *const c_void) }
+        }
+    }
+
+    impl Eq for AxWindowRef {}
+
+    impl std::fmt::Debug for AxWindowRef {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_tuple("AxWindowRef").field(&self.0).finish()
+        }
+    }
+
+    impl Drop for AxWindowRef {
+        fn drop(&mut self) {
+            unsafe {
+                CFRelease(self.0);
+            }
+        }
     }
 
     #[link(name = "AppKit", kind = "framework")]
@@ -1482,14 +1578,16 @@ mod macos_native {
                 return ActiveWindow {
                     app_name,
                     window_id: None,
+                    ax_window: None,
                 };
             }
 
             let win_hash = CFHash(focused_win as *const c_void) as u64;
-            CFRelease(focused_win);
+            let ax_window = AxWindowRef::from_owned(focused_win);
             ActiveWindow {
                 app_name,
                 window_id: format_macos_window_id(i64::from(pid), win_hash),
+                ax_window,
             }
         }
     }
@@ -1679,48 +1777,60 @@ mod macos_native {
                 for i in 0..item_count {
                     let item = msg_ptr_usize(items, sel_obj_at, i);
                     if item.is_null() {
-                        continue;
+                        return PasteboardSnapshot::Unreadable(
+                            "pasteboard returned a null item".to_string(),
+                        );
                     }
                     let types = msg_ptr_0(item, sel_types);
                     if types.is_null() {
-                        continue;
+                        return PasteboardSnapshot::Unreadable(
+                            "pasteboard item returned null types".to_string(),
+                        );
                     }
                     let type_count = msg_usize_0(types, sel_count);
+                    if type_count == 0 {
+                        return PasteboardSnapshot::Unreadable(
+                            "pasteboard item declared no representations".to_string(),
+                        );
+                    }
                     let mut reps = Vec::with_capacity(type_count);
                     for j in 0..type_count {
                         let uti_obj = msg_ptr_usize(types, sel_obj_at, j);
                         if uti_obj.is_null() {
-                            continue;
+                            return PasteboardSnapshot::Unreadable(
+                                "pasteboard item contained a null UTI".to_string(),
+                            );
                         }
                         let uti_cstr = msg_cstr_0(uti_obj, sel_utf8);
                         if uti_cstr.is_null() {
-                            continue;
+                            return PasteboardSnapshot::Unreadable(
+                                "pasteboard item contained an unreadable UTI string".to_string(),
+                            );
                         }
                         let uti = CStr::from_ptr(uti_cstr).to_string_lossy().into_owned();
                         let ns_data = msg_ptr_ptr(item, sel_data_for, uti_obj);
                         if ns_data.is_null() {
-                            continue;
+                            return PasteboardSnapshot::Unreadable(format!(
+                                "pasteboard representation '{uti}' could not be read"
+                            ));
                         }
                         let len = msg_usize_0(ns_data, sel_len);
                         let ptr = msg_bytes_0(ns_data, sel_bytes);
-                        let bytes = if len > 0 && !ptr.is_null() {
+                        if len > 0 && ptr.is_null() {
+                            return PasteboardSnapshot::Unreadable(format!(
+                                "pasteboard representation '{uti}' had null byte buffer"
+                            ));
+                        }
+                        let bytes = if len > 0 {
                             std::slice::from_raw_parts(ptr, len).to_vec()
                         } else {
                             Vec::new()
                         };
                         reps.push((uti, bytes));
                     }
-                    if !reps.is_empty() {
-                        saved_items.push(reps);
-                    }
+                    saved_items.push(reps);
                 }
-                if saved_items.is_empty() {
-                    PasteboardSnapshot::Unreadable(
-                        "pasteboard items present but no representations could be read".to_string(),
-                    )
-                } else {
-                    PasteboardSnapshot::Items(saved_items)
-                }
+                PasteboardSnapshot::Items(saved_items)
             })
         }
     }
@@ -1777,10 +1887,6 @@ mod macos_native {
                         "previous clipboard could not be captured before paste ({reason})"
                     )),
                     PasteboardSnapshot::Items(saved_items) => {
-                        let _ = msg_isize_0(
-                            pb,
-                            sel_registerName(b"clearContents\0".as_ptr().cast::<c_char>()),
-                        );
                         let arr_cls = objc_getClass(b"NSMutableArray\0".as_ptr().cast::<c_char>());
                         let item_cls =
                             objc_getClass(b"NSPasteboardItem\0".as_ptr().cast::<c_char>());
@@ -1795,6 +1901,10 @@ mod macos_native {
                             sel_registerName(b"arrayWithCapacity:\0".as_ptr().cast::<c_char>()),
                             saved_items.len(),
                         );
+                        if ns_arr.is_null() {
+                            return Err("failed allocating NSMutableArray for pasteboard restore"
+                                .to_string());
+                        }
                         let sel_alloc = sel_registerName(b"alloc\0".as_ptr().cast::<c_char>());
                         let sel_init = sel_registerName(b"init\0".as_ptr().cast::<c_char>());
                         let sel_autorelease =
@@ -1808,15 +1918,26 @@ mod macos_native {
 
                         for reps in saved_items {
                             let raw_item = msg_ptr_0(item_cls, sel_alloc);
+                            if raw_item.is_null() {
+                                return Err(
+                                    "failed allocating NSPasteboardItem for pasteboard restore"
+                                        .to_string(),
+                                );
+                            }
                             let item = msg_ptr_0(raw_item, sel_init);
                             if item.is_null() {
-                                continue;
+                                return Err(
+                                    "failed initializing NSPasteboardItem for pasteboard restore"
+                                        .to_string(),
+                                );
                             }
                             let item = msg_ptr_0(item, sel_autorelease);
                             for (uti, bytes) in reps {
                                 let ns_uti = ns_string_from_rust(uti);
                                 if ns_uti.is_null() {
-                                    continue;
+                                    return Err(format!(
+                                        "failed allocating NSString for pasteboard UTI '{uti}'"
+                                    ));
                                 }
                                 let ns_data = msg_ptr_bytes_len(
                                     data_cls,
@@ -1824,12 +1945,23 @@ mod macos_native {
                                     bytes.as_ptr(),
                                     bytes.len(),
                                 );
-                                if !ns_data.is_null() {
-                                    let _ = msg_bool_ptr_ptr(item, sel_set_data, ns_data, ns_uti);
+                                if ns_data.is_null() {
+                                    return Err(format!(
+                                        "failed allocating NSData for pasteboard UTI '{uti}'"
+                                    ));
+                                }
+                                if !msg_bool_ptr_ptr(item, sel_set_data, ns_data, ns_uti) {
+                                    return Err(format!(
+                                        "NSPasteboardItem.setData:forType: failed for '{uti}'"
+                                    ));
                                 }
                             }
                             msg_void_ptr(ns_arr, sel_add_obj, item);
                         }
+                        let _ = msg_isize_0(
+                            pb,
+                            sel_registerName(b"clearContents\0".as_ptr().cast::<c_char>()),
+                        );
                         let ok = msg_bool_ptr(
                             pb,
                             sel_registerName(b"writeObjects:\0".as_ptr().cast::<c_char>()),
@@ -2301,6 +2433,9 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+if [ "$BLOCKING" = "0" ] && [ -f "$STATE/fail_persistent_copy" ]; then
+  exit 1
+fi
 cat > "$STATE/data"
 printf '%s\n' "$MIME" > "$STATE/mime"
 if [ -f "$STATE/switch_focus_on_copy" ]; then
@@ -2312,6 +2447,9 @@ if [ "$BLOCKING" = "1" ] && [ -f "$STATE/blocking_paste_once" ]; then
     sleep 0.02
   done
   rm -f "$STATE/data" "$STATE/mime" "$STATE/paste_consumed"
+  if [ -f "$STATE/paste_once_exit_error" ]; then
+    exit 2
+  fi
 fi
 "#
             ),
@@ -2329,6 +2467,9 @@ if [ -f "$STATE/switch_focus_on_ydotool_fail" ]; then
 fi
 if [ -f "$STATE/fail_paste" ]; then
   exit 1
+fi
+if [ -f "$STATE/never_consume" ]; then
+  exit 0
 fi
 if [ -f "$STATE/slow_reader_700ms" ]; then
   (
@@ -2451,11 +2592,23 @@ echo "wtype" >> "$STATE/paste_calls"
         fs::write(state_dir.join("fail_paste"), b"1").expect("fail flag");
         let err = inject_text("recoverable transcript", Some(&win_a), true)
             .expect_err("failed paste must return error");
-        assert!(err.contains("copied transcript to clipboard"));
+        assert!(err.contains("transcript copied to clipboard"));
         assert_eq!(
             fs::read_to_string(state_dir.join("data")).expect("transcript preserved"),
             "recoverable transcript"
         );
+
+        // 5b. Failed paste + failed recovery copy must NOT claim transcript was copied.
+        let _ = fs::remove_file(state_dir.join("paste_consumed"));
+        fs::write(state_dir.join("fail_persistent_copy"), b"1").expect("fail recovery");
+        let err = inject_text("lost transcript", Some(&win_a), true)
+            .expect_err("failed paste + recovery must return error");
+        assert!(
+            !err.contains("transcript copied to clipboard"),
+            "unexpected false copy claim: {err}"
+        );
+        assert!(err.contains("also failed copying transcript to clipboard"));
+        let _ = fs::remove_file(state_dir.join("fail_persistent_copy"));
         let _ = fs::remove_file(state_dir.join("fail_paste"));
 
         // 6. Focus change during clipboard write must block paste completely.
@@ -2466,11 +2619,28 @@ echo "wtype" >> "$STATE/paste_calls"
         let err = inject_text("private message", Some(&win_a), true)
             .expect_err("late focus change must abort paste");
         assert!(err.contains("active window changed"));
+        assert!(err.contains("transcript copied to clipboard"));
         assert!(!state_dir.join("paste_calls").exists());
         assert_eq!(
             fs::read_to_string(state_dir.join("data")).expect("transcript kept on clipboard"),
             "private message"
         );
+
+        // 6b. Late focus change + failed recovery copy must report clipboard failure accurately.
+        let _ = fs::remove_file(state_dir.join("paste_calls"));
+        let _ = fs::remove_file(state_dir.join("paste_consumed"));
+        fs::write(state_dir.join("window_json"), win_a_json).expect("reset win_a");
+        fs::write(state_dir.join("switch_focus_on_copy"), b"1").expect("switch flag");
+        fs::write(state_dir.join("fail_persistent_copy"), b"1").expect("fail recovery");
+        let err = inject_text("private message 2", Some(&win_a), true)
+            .expect_err("late focus change + failed recovery must error");
+        assert!(err.contains("active window changed"));
+        assert!(
+            !err.contains("transcript copied to clipboard"),
+            "unexpected false copy claim: {err}"
+        );
+        assert!(err.contains("also failed copying transcript to clipboard"));
+        let _ = fs::remove_file(state_dir.join("fail_persistent_copy"));
 
         // 7. Focus change between failed ydotool and fallback wtype must abort wtype.
         let _ = fs::remove_file(state_dir.join("paste_calls"));
@@ -2495,6 +2665,36 @@ echo "wtype" >> "$STATE/paste_calls"
             ClipboardSnapshot::Unreadable(_)
         ));
         let _ = fs::remove_file(state_dir.join("fail_snapshot"));
+
+        // 8b. Unconfirmed blocking paste timeout must NOT restore old clipboard over transcript.
+        let _ = fs::remove_file(state_dir.join("paste_consumed"));
+        fs::write(state_dir.join("data"), b"previous secret").expect("prev secret");
+        fs::write(state_dir.join("mime"), "text/plain;charset=utf-8\n").expect("mime");
+        fs::write(state_dir.join("never_consume"), b"1").expect("never consume");
+        let err = inject_text_with_timeouts("unconfirmed transcript", Some(&win_a), true, 120, 150)
+            .expect_err("timeout must return error");
+        assert!(err.contains("paste delivery was not confirmed"));
+        assert!(err.contains("transcript copied to clipboard"));
+        assert_eq!(
+            fs::read_to_string(state_dir.join("data")).expect("transcript kept after timeout"),
+            "unconfirmed transcript"
+        );
+        let _ = fs::remove_file(state_dir.join("never_consume"));
+
+        // 8c. Unexpected non-zero exit from blocking paste helper must NOT restore old clipboard.
+        let _ = fs::remove_file(state_dir.join("paste_consumed"));
+        fs::write(state_dir.join("data"), b"previous secret 2").expect("prev secret 2");
+        fs::write(state_dir.join("mime"), "text/plain;charset=utf-8\n").expect("mime");
+        fs::write(state_dir.join("paste_once_exit_error"), b"1").expect("exit error flag");
+        let err = inject_text("helper crash transcript", Some(&win_a), true)
+            .expect_err("non-zero helper exit must return error");
+        assert!(err.contains("exited unexpectedly"));
+        assert!(err.contains("transcript copied to clipboard"));
+        assert_eq!(
+            fs::read_to_string(state_dir.join("data")).expect("transcript kept after helper crash"),
+            "helper crash transcript"
+        );
+        let _ = fs::remove_file(state_dir.join("paste_once_exit_error"));
 
         // 9. KDE window query uses single getactivewindow + explicit window-ID classname lookup,
         //    and pre-paste recheck uses only a single getactivewindow command.
