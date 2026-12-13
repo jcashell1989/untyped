@@ -140,13 +140,22 @@ in
       if [ "$untyped_app_changed" = "1" ]; then
         /bin/mkdir -p "$(dirname "$untyped_app")"
         tmp_app="$(/usr/bin/mktemp -d "$untyped_app.tmp.XXXXXX")"
-        /usr/bin/install -d -m 0755 -o root -g wheel "$tmp_app/Contents/MacOS" "$tmp_app/Contents/Resources"
+        /usr/sbin/chown root:wheel "$tmp_app"
+        /bin/chmod 0755 "$tmp_app"
+        /usr/bin/install -d -m 0755 -o root -g wheel "$tmp_app/Contents" "$tmp_app/Contents/MacOS" "$tmp_app/Contents/Resources"
         /usr/bin/install -m 0755 -o root -g wheel "${cfg.package}/bin/untyped" "$tmp_app/Contents/MacOS/untyped"
         /usr/bin/install -m 0644 -o root -g wheel "${infoPlist}" "$tmp_app/Contents/Info.plist"
         /usr/bin/install -m 0644 -o root -g wheel "${appStamp}" "$tmp_app/Contents/Resources/nix-source"
         /usr/bin/codesign --force --deep --sign - "$tmp_app"
+        /bin/chmod -R go-w,a+rX "$tmp_app"
         /bin/rm -rf -- "$untyped_app"
         /bin/mv "$tmp_app" "$untyped_app"
+      elif ! /usr/bin/sudo -u "$untyped_user" /bin/test -x "$untyped_bin" || ! /usr/bin/sudo -u "$untyped_user" /bin/test -r "$untyped_plist"; then
+        /usr/sbin/chown -R root:wheel "$untyped_app"
+        /bin/chmod -R go-w,a+rX "$untyped_app"
+        /bin/chmod 0755 "$untyped_app" "$untyped_app/Contents" "$untyped_app/Contents/MacOS" "$untyped_app/Contents/Resources" "$untyped_bin"
+        /bin/chmod 0644 "$untyped_plist" "$untyped_stamp"
+        untyped_app_changed=1
       fi
 
       ${lib.optionalString (cfg.settings != { }) ''
