@@ -17,7 +17,10 @@ use crate::wav;
 
 const MIN_RECORDING_MS: u128 = 250;
 const RELEASE_TAIL_MS: u64 = 150;
-const CLIPBOARD_RESTORE_DELAY_MS: u64 = 500;
+/// Fallback settle delay when clipboard helper does not block for paste delivery (e.g. macOS or non-blocking shim).
+const FALLBACK_CLIPBOARD_RESTORE_DELAY_MS: u64 = 1500;
+/// Maximum time to wait for `wl-copy --foreground --paste-once` / `xclip -loops 1` to serve the paste.
+const PASTE_DELIVERY_WAIT_TIMEOUT_MS: u64 = 10_000;
 const DAEMON_CONTROL_TIMEOUT_SECS: u64 = 10;
 const DAEMON_DICTATE_TIMEOUT_SECS: u64 = 150;
 const MAX_DAEMON_REPLY_BYTES: u64 = 2 * 1024 * 1024;
@@ -254,9 +257,9 @@ pub struct ActiveWindow {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn format_macos_window_id(pid: i64, window_number: i64) -> Option<String> {
-    if pid > 0 && window_number > 0 {
-        Some(format!("macos:{pid}:{window_number}"))
+fn format_macos_window_id(pid: i64, window_token: u64) -> Option<String> {
+    if pid > 0 && window_token > 0 {
+        Some(format!("macos:{pid}:{window_token:x}"))
     } else {
         None
     }
@@ -264,7 +267,12 @@ fn format_macos_window_id(pid: i64, window_number: i64) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 pub fn active_window() -> ActiveWindow {
-    macos_native::frontmost_window()
+    macos_native::focused_window()
+}
+
+#[cfg(target_os = "macos")]
+fn active_window_id_only() -> Option<String> {
+    macos_native::focused_window().window_id
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -307,28 +315,56 @@ fn parse_hyprctl_active_window_class(stdout: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn active_window() -> ActiveWindow {
-    let try_cmd = |program: &str, args: &[&str]| -> Option<String> {
-        let output = Command::new(program)
-            .args(args)
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if name.is_empty() {
-            None
-        } else {
-            Some(name)
-        }
-    };
+fn run_trimmed_cmd(program: &str, args: &[&str]) -> Option<String> {
+    let output = Command::new(program)
+        .args(args)
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
 
+/// Fast, single-command active window ID query used for pre-paste focus re-verification.
+#[cfg(target_os = "linux")]
+fn active_window_id_only() -> Option<String> {
     let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
 
     if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
-        if let Some(json) = try_cmd("hyprctl", &["activewindow", "-j"]) {
+        if let Some(json) = run_trimmed_cmd("hyprctl", &["activewindow", "-j"]) {
+            let parsed = parse_hyprctl_active_window(&json);
+            if parsed.window_id.is_some() {
+                return parsed.window_id;
+            }
+        }
+    }
+
+    if let Some(id) = run_trimmed_cmd("kdotool", &["getactivewindow"]) {
+        return Some(format!("kde:{id}"));
+    }
+
+    if !is_wayland {
+        if let Some(id) = run_trimmed_cmd("xdotool", &["getactivewindow"]) {
+            return Some(format!("x11:{id}"));
+        }
+    }
+
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub fn active_window() -> ActiveWindow {
+    let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+        if let Some(json) = run_trimmed_cmd("hyprctl", &["activewindow", "-j"]) {
             let parsed = parse_hyprctl_active_window(&json);
             if parsed.window_id.is_some() || parsed.app_name.is_some() {
                 return parsed;
@@ -336,8 +372,9 @@ pub fn active_window() -> ActiveWindow {
         }
     }
 
-    if let Some(id) = try_cmd("kdotool", &["getactivewindow"]) {
-        let app_name = try_cmd("kdotool", &["getactivewindow", "getwindowclassname"]);
+    if let Some(id) = run_trimmed_cmd("kdotool", &["getactivewindow"]) {
+        // Query class for the exact window ID captured above (not a second getactivewindow call).
+        let app_name = run_trimmed_cmd("kdotool", &["getwindowclassname", &id]);
         return ActiveWindow {
             app_name,
             window_id: Some(format!("kde:{id}")),
@@ -347,8 +384,8 @@ pub fn active_window() -> ActiveWindow {
     // Never trust XWayland `xdotool` window IDs under Wayland: they cannot confirm
     // which native Wayland window currently has input focus.
     if !is_wayland {
-        if let Some(id) = try_cmd("xdotool", &["getactivewindow"]) {
-            let app_name = try_cmd("xdotool", &["getactivewindow", "getwindowclassname"]);
+        if let Some(id) = run_trimmed_cmd("xdotool", &["getactivewindow"]) {
+            let app_name = run_trimmed_cmd("xdotool", &["getwindowclassname", &id]);
             return ActiveWindow {
                 app_name,
                 window_id: Some(format!("x11:{id}")),
@@ -364,7 +401,15 @@ pub fn active_window() -> ActiveWindow {
     ActiveWindow::default()
 }
 
-fn verify_paste_destination(started: &ActiveWindow, current: &ActiveWindow) -> Result<(), String> {
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn active_window_id_only() -> Option<String> {
+    None
+}
+
+fn verify_paste_destination_id(
+    started: &ActiveWindow,
+    current_id: Option<&str>,
+) -> Result<(), String> {
     let Some(start_id) = started.window_id.as_deref() else {
         return Err(
             "could not confirm destination window before pasting; transcript copied to clipboard instead"
@@ -377,7 +422,7 @@ fn verify_paste_destination(started: &ActiveWindow, current: &ActiveWindow) -> R
                 .to_string(),
         );
     }
-    match current.window_id.as_deref() {
+    match current_id {
         Some(curr_id) if curr_id == start_id => Ok(()),
         Some(_) => Err(
             "active window changed during dictation; transcript copied to clipboard instead of pasting"
@@ -388,6 +433,11 @@ fn verify_paste_destination(started: &ActiveWindow, current: &ActiveWindow) -> R
                 .to_string(),
         ),
     }
+}
+
+#[cfg(test)]
+fn verify_paste_destination(started: &ActiveWindow, current: &ActiveWindow) -> Result<(), String> {
+    verify_paste_destination_id(started, current.window_id.as_deref())
 }
 
 pub fn play_cue(enabled: bool, start: bool) {
@@ -524,7 +574,7 @@ fn pick_wayland_mime_type(types_output: &str) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn copy_to_clipboard(text: &str) -> Result<(), String> {
-    write_stdin_command("pbcopy", &[], text.as_bytes())
+    macos_native::write_pasteboard_text(text).map(|_| ())
 }
 
 #[cfg(target_os = "linux")]
@@ -543,62 +593,23 @@ fn copy_to_clipboard(_text: &str) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-fn snapshot_clipboard() -> ClipboardSnapshot {
-    match Command::new("pbpaste").output() {
-        Ok(o) if o.status.success() => {
-            if o.stdout.is_empty() {
-                ClipboardSnapshot::Empty
-            } else {
-                ClipboardSnapshot::Content {
-                    mime_type: None,
-                    bytes: o.stdout,
-                }
-            }
-        }
-        Ok(o) => ClipboardSnapshot::Unreadable(format!("pbpaste exited with {}", o.status)),
-        Err(err) => ClipboardSnapshot::Unreadable(format!("failed launching pbpaste: {err}")),
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn read_current_clipboard_text() -> Option<Vec<u8>> {
-    Command::new("pbpaste")
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| out.stdout)
-}
-
-#[cfg(target_os = "macos")]
-fn restore_clipboard_snapshot(snapshot: &ClipboardSnapshot) -> Result<(), String> {
-    match snapshot {
-        ClipboardSnapshot::Empty => write_stdin_command("pbcopy", &[], &[]),
-        ClipboardSnapshot::Content { bytes, .. } => write_stdin_command("pbcopy", &[], bytes),
-        ClipboardSnapshot::Unreadable(reason) => Err(format!(
-            "previous clipboard could not be captured before paste ({reason})"
-        )),
-    }
-}
-
-#[cfg(target_os = "macos")]
 pub fn inject_text(
     text: &str,
     expected_window: Option<&ActiveWindow>,
     restore_clipboard: bool,
 ) -> Result<(), String> {
     let previous = if restore_clipboard {
-        Some(snapshot_clipboard())
+        Some(macos_native::snapshot_pasteboard())
     } else {
         None
     };
 
-    copy_to_clipboard(text)?;
+    let written_change_count = macos_native::write_pasteboard_text(text)?;
     thread::sleep(Duration::from_millis(20));
 
     if let Some(started) = expected_window {
-        let current = active_window();
-        verify_paste_destination(started, &current)?;
+        let current_id = active_window_id_only();
+        verify_paste_destination_id(started, current_id.as_deref())?;
     }
 
     if let Err(err) = macos_native::send_cmd_v() {
@@ -608,9 +619,9 @@ pub fn inject_text(
     }
 
     if let Some(prev) = previous {
-        thread::sleep(Duration::from_millis(CLIPBOARD_RESTORE_DELAY_MS));
-        if read_current_clipboard_text().as_deref() == Some(text.as_bytes()) {
-            if let Err(err) = restore_clipboard_snapshot(&prev) {
+        thread::sleep(Duration::from_millis(FALLBACK_CLIPBOARD_RESTORE_DELAY_MS));
+        if macos_native::pasteboard_change_count() == Some(written_change_count) {
+            if let Err(err) = macos_native::restore_pasteboard(&prev) {
                 eprintln!("warning: failed restoring previous clipboard: {err}");
             }
         }
@@ -781,6 +792,37 @@ fn restore_clipboard_snapshot(
 }
 
 #[cfg(target_os = "linux")]
+fn spawn_paste_once_clipboard(is_wayland: bool, text: &str) -> Result<std::process::Child, String> {
+    let (program, args): (&str, &[&str]) = if is_wayland {
+        ("wl-copy", &["--foreground", "--paste-once"])
+    } else {
+        ("xclip", &["-i", "-selection", "clipboard", "-loops", "1"])
+    };
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| format!("failed launching {program}: {err}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(text.as_bytes())
+            .map_err(|err| format!("failed writing stdin to {program}: {err}"))?;
+    }
+    Ok(child)
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_persistent_recovery_clipboard(paste_once: &mut Option<std::process::Child>, text: &str) {
+    if let Some(mut child) = paste_once.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let _ = copy_to_clipboard(text);
+}
+
+#[cfg(target_os = "linux")]
 pub fn inject_text(
     text: &str,
     expected_window: Option<&ActiveWindow>,
@@ -793,13 +835,42 @@ pub fn inject_text(
         None
     };
 
-    copy_to_clipboard(text)?;
+    // When restoring the clipboard, prefer event-driven single-paste delivery
+    // (`wl-copy --foreground --paste-once` / `xclip -loops 1`) so slow targets
+    // finish reading the transcript before the previous clipboard is restored.
+    let mut paste_once_child = if restore_clipboard {
+        Some(spawn_paste_once_clipboard(is_wayland, text)?)
+    } else {
+        copy_to_clipboard(text)?;
+        None
+    };
+
     thread::sleep(Duration::from_millis(20));
 
-    // Re-verify destination focus immediately before triggering the paste shortcut.
+    let blocking_delivery = if let Some(child) = paste_once_child.as_mut() {
+        match child.try_wait() {
+            Ok(None) => true,
+            _ => {
+                // Helper already exited (e.g. a clipboard manager consumed the single paste
+                // or a non-blocking helper/shim was used): repopulate persistently before paste.
+                paste_once_child = None;
+                copy_to_clipboard(text)?;
+                thread::sleep(Duration::from_millis(20));
+                false
+            }
+        }
+    } else {
+        false
+    };
+
+    // Re-verify destination focus immediately before triggering the paste shortcut
+    // using a single atomic window-ID query.
     if let Some(started) = expected_window {
-        let current = active_window();
-        verify_paste_destination(started, &current)?;
+        let current_id = active_window_id_only();
+        if let Err(reason) = verify_paste_destination_id(started, current_id.as_deref()) {
+            ensure_persistent_recovery_clipboard(&mut paste_once_child, text);
+            return Err(reason);
+        }
     }
 
     let app_name = expected_window.and_then(|w| w.app_name.as_deref());
@@ -822,8 +893,11 @@ pub fn inject_text(
         } else {
             // Re-verify focus again right before trying the fallback paste tool.
             if let Some(started) = expected_window {
-                let current = active_window();
-                verify_paste_destination(started, &current)?;
+                let current_id = active_window_id_only();
+                if let Err(reason) = verify_paste_destination_id(started, current_id.as_deref()) {
+                    ensure_persistent_recovery_clipboard(&mut paste_once_child, text);
+                    return Err(reason);
+                }
             }
             let wtype_args: &[&str] = if terminal {
                 &[
@@ -852,7 +926,8 @@ pub fn inject_text(
     };
 
     if !pasted {
-        // Leave dictated text on the clipboard so the user can paste manually without re-recording.
+        // Leave dictated text persistently on the clipboard so the user can paste manually.
+        ensure_persistent_recovery_clipboard(&mut paste_once_child, text);
         return Err(
             "copied transcript to clipboard, but paste tool (ydotool/wtype/xdotool) failed"
                 .to_string(),
@@ -860,11 +935,48 @@ pub fn inject_text(
     }
 
     if let Some(prev) = previous {
-        thread::sleep(Duration::from_millis(CLIPBOARD_RESTORE_DELAY_MS));
-        // Respect newer user clipboard edits made while waiting for the paste to settle.
-        if read_current_clipboard_text(is_wayland).as_deref() == Some(text.as_bytes()) {
-            if let Err(err) = restore_clipboard_snapshot(is_wayland, &prev) {
-                eprintln!("warning: failed restoring previous clipboard: {err}");
+        if blocking_delivery {
+            if let Some(mut child) = paste_once_child.take() {
+                let deadline =
+                    Instant::now() + Duration::from_millis(PASTE_DELIVERY_WAIT_TIMEOUT_MS);
+                let mut delivered = false;
+                while Instant::now() < deadline {
+                    match child.try_wait() {
+                        Ok(Some(_)) => {
+                            delivered = true;
+                            break;
+                        }
+                        Ok(None) => thread::sleep(Duration::from_millis(20)),
+                        Err(_) => break,
+                    }
+                }
+                if !delivered {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    eprintln!(
+                        "warning: paste target did not read clipboard within {} ms; restoring previous clipboard",
+                        PASTE_DELIVERY_WAIT_TIMEOUT_MS
+                    );
+                }
+            }
+            // After `--paste-once` exits, the clipboard is empty unless a user copied something new.
+            let current = read_current_clipboard_text(is_wayland);
+            let user_replaced = matches!(
+                current.as_deref(),
+                Some(bytes) if !bytes.is_empty() && bytes != text.as_bytes()
+            );
+            if !user_replaced {
+                if let Err(err) = restore_clipboard_snapshot(is_wayland, &prev) {
+                    eprintln!("warning: failed restoring previous clipboard: {err}");
+                }
+            }
+        } else {
+            thread::sleep(Duration::from_millis(FALLBACK_CLIPBOARD_RESTORE_DELAY_MS));
+            // Respect newer user clipboard edits made while waiting for the paste to settle.
+            if read_current_clipboard_text(is_wayland).as_deref() == Some(text.as_bytes()) {
+                if let Err(err) = restore_clipboard_snapshot(is_wayland, &prev) {
+                    eprintln!("warning: failed restoring previous clipboard: {err}");
+                }
             }
         }
     }
@@ -988,8 +1100,8 @@ impl DictationController {
             return Ok(None);
         }
 
-        let current_window = active_window();
-        if let Err(reason) = verify_paste_destination(&started_window, &current_window) {
+        let current_id = active_window_id_only();
+        if let Err(reason) = verify_paste_destination_id(&started_window, current_id.as_deref()) {
             if let Err(clip_err) = copy_to_clipboard(&text) {
                 return Err(format!(
                     "{reason} (also failed copying to clipboard: {clip_err})"
@@ -1168,7 +1280,7 @@ pub fn run_daemon(cfg: ClientConfig, debug_keys: bool) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 mod macos_native {
-    use std::ffi::{c_char, c_void, CStr};
+    use std::ffi::{c_char, c_void, CStr, CString};
     use std::ptr;
     use std::sync::{mpsc, Arc};
     use std::thread;
@@ -1181,10 +1293,6 @@ mod macos_native {
     const K_CG_SESSION_EVENT_TAP: u32 = 1;
     const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
     const K_CG_EVENT_TAP_OPTION_LISTEN_ONLY: u32 = 1;
-    const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1;
-    const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 16;
-    const K_CG_NULL_WINDOW_ID: u32 = 0;
-    const K_CF_NUMBER_SINT64_TYPE: isize = 4;
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 
     const K_CG_EVENT_KEY_DOWN: u32 = 10;
@@ -1213,7 +1321,6 @@ mod macos_native {
     extern "C" {
         fn CGPreflightListenEventAccess() -> bool;
         fn CGRequestListenEventAccess() -> bool;
-        fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> *const c_void;
         fn CGEventTapCreate(
             tap: u32,
             place: u32,
@@ -1237,16 +1344,19 @@ mod macos_native {
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
         fn AXIsProcessTrusted() -> bool;
+        fn AXUIElementCreateSystemWide() -> *mut c_void;
+        fn AXUIElementCopyAttributeValue(
+            element: *mut c_void,
+            attribute: *const c_void,
+            value: *mut *mut c_void,
+        ) -> i32;
+        fn AXUIElementGetPid(element: *mut c_void, pid: *mut i32) -> i32;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
         static kCFRunLoopCommonModes: *const c_void;
-        fn CFArrayGetCount(the_array: *const c_void) -> isize;
-        fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
-        fn CFDictionaryGetValue(the_dict: *const c_void, key: *const c_void) -> *const c_void;
-        fn CFNumberGetValue(number: *const c_void, the_type: isize, value_ptr: *mut c_void)
-            -> bool;
+        fn CFHash(cf: *const c_void) -> usize;
         fn CFStringCreateWithCString(
             alloc: *const c_void,
             c_str: *const c_char,
@@ -1269,31 +1379,32 @@ mod macos_native {
         fn CFRelease(cf: *mut c_void);
     }
 
-    unsafe fn dict_i64(dict: *const c_void, key: *const c_void) -> Option<i64> {
-        let val = CFDictionaryGetValue(dict, key);
-        if val.is_null() {
-            return None;
-        }
-        let mut out: i64 = 0;
-        if CFNumberGetValue(
-            val,
-            K_CF_NUMBER_SINT64_TYPE,
-            (&mut out as *mut i64).cast::<c_void>(),
-        ) {
-            Some(out)
-        } else {
-            None
-        }
+    #[link(name = "AppKit", kind = "framework")]
+    extern "C" {}
+
+    #[link(name = "Foundation", kind = "framework")]
+    extern "C" {}
+
+    #[link(name = "objc", kind = "dylib")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
     }
 
-    unsafe fn dict_string(dict: *const c_void, key: *const c_void) -> Option<String> {
-        let val = CFDictionaryGetValue(dict, key);
-        if val.is_null() {
+    pub enum PasteboardSnapshot {
+        Empty,
+        Items(Vec<Vec<(String, Vec<u8>)>>),
+        Unreadable(String),
+    }
+
+    unsafe fn cf_string_to_rust(cf_str: *const c_void) -> Option<String> {
+        if cf_str.is_null() {
             return None;
         }
         let mut buf = [0 as c_char; 512];
         if CFStringGetCString(
-            val,
+            cf_str,
             buf.as_mut_ptr(),
             buf.len() as isize,
             K_CF_STRING_ENCODING_UTF8,
@@ -1312,79 +1423,425 @@ mod macos_native {
         }
     }
 
-    /// Return the frontmost normal (layer 0) macOS window with its unique CGWindowNumber.
-    pub fn frontmost_window() -> ActiveWindow {
+    unsafe fn ax_copy_attr(element: *mut c_void, attr_name: &[u8]) -> *mut c_void {
+        let key = CFStringCreateWithCString(
+            ptr::null(),
+            attr_name.as_ptr().cast::<c_char>(),
+            K_CF_STRING_ENCODING_UTF8,
+        );
+        if key.is_null() {
+            return ptr::null_mut();
+        }
+        let mut val: *mut c_void = ptr::null_mut();
+        let err = AXUIElementCopyAttributeValue(element, key, &mut val);
+        CFRelease(key as *mut c_void);
+        if err == 0 {
+            val
+        } else {
+            if !val.is_null() {
+                CFRelease(val);
+            }
+            ptr::null_mut()
+        }
+    }
+
+    /// Return the actual keyboard-focused macOS application and window via Accessibility
+    /// (`AXFocusedApplication` + `AXFocusedWindow`), capturing floating panels and sheets
+    /// rather than relying on layer-0 window z-order.
+    pub fn focused_window() -> ActiveWindow {
         unsafe {
-            let list = CGWindowListCopyWindowInfo(
-                K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
-                K_CG_NULL_WINDOW_ID,
-            );
-            if list.is_null() {
+            if !AXIsProcessTrusted() {
+                return ActiveWindow::default();
+            }
+            let system_wide = AXUIElementCreateSystemWide();
+            if system_wide.is_null() {
+                return ActiveWindow::default();
+            }
+            let focused_app = ax_copy_attr(system_wide, b"AXFocusedApplication\0");
+            CFRelease(system_wide);
+            if focused_app.is_null() {
                 return ActiveWindow::default();
             }
 
-            let k_layer = CFStringCreateWithCString(
-                ptr::null(),
-                b"kCGWindowLayer\0".as_ptr().cast::<c_char>(),
-                K_CF_STRING_ENCODING_UTF8,
-            );
-            let k_number = CFStringCreateWithCString(
-                ptr::null(),
-                b"kCGWindowNumber\0".as_ptr().cast::<c_char>(),
-                K_CF_STRING_ENCODING_UTF8,
-            );
-            let k_pid = CFStringCreateWithCString(
-                ptr::null(),
-                b"kCGWindowOwnerPID\0".as_ptr().cast::<c_char>(),
-                K_CF_STRING_ENCODING_UTF8,
-            );
-            let k_owner = CFStringCreateWithCString(
-                ptr::null(),
-                b"kCGWindowOwnerName\0".as_ptr().cast::<c_char>(),
-                K_CF_STRING_ENCODING_UTF8,
-            );
+            let mut pid: i32 = 0;
+            let pid_err = AXUIElementGetPid(focused_app, &mut pid);
+            let title_cf = ax_copy_attr(focused_app, b"AXTitle\0");
+            let app_name = cf_string_to_rust(title_cf);
+            if !title_cf.is_null() {
+                CFRelease(title_cf);
+            }
 
-            let mut result = ActiveWindow::default();
-            if !k_layer.is_null() && !k_number.is_null() && !k_pid.is_null() && !k_owner.is_null() {
-                let self_pid = i64::from(std::process::id());
-                let count = CFArrayGetCount(list);
-                for idx in 0..count {
-                    let dict = CFArrayGetValueAtIndex(list, idx);
-                    if dict.is_null() {
-                        continue;
-                    }
-                    let layer = dict_i64(dict, k_layer).unwrap_or(-1);
-                    if layer != 0 {
-                        continue;
-                    }
-                    let pid = dict_i64(dict, k_pid).unwrap_or(0);
-                    let win_num = dict_i64(dict, k_number).unwrap_or(0);
-                    if pid <= 0 || pid == self_pid || win_num <= 0 {
-                        continue;
-                    }
-                    let app_name = dict_string(dict, k_owner);
-                    result = ActiveWindow {
-                        app_name,
-                        window_id: format_macos_window_id(pid, win_num),
-                    };
-                    break;
+            let focused_win = ax_copy_attr(focused_app, b"AXFocusedWindow\0");
+            CFRelease(focused_app);
+
+            if pid_err != 0 || pid <= 0 || pid as u32 == std::process::id() || focused_win.is_null()
+            {
+                if !focused_win.is_null() {
+                    CFRelease(focused_win);
                 }
+                return ActiveWindow {
+                    app_name,
+                    window_id: None,
+                };
             }
 
-            if !k_layer.is_null() {
-                CFRelease(k_layer as *mut c_void);
+            let win_hash = CFHash(focused_win as *const c_void) as u64;
+            CFRelease(focused_win);
+            ActiveWindow {
+                app_name,
+                window_id: format_macos_window_id(i64::from(pid), win_hash),
             }
-            if !k_number.is_null() {
-                CFRelease(k_number as *mut c_void);
+        }
+    }
+
+    // Typed Objective-C message send helpers (non-variadic for ARM64 ABI safety).
+    unsafe fn msg_ptr_0(obj: *mut c_void, sel: *mut c_void) -> *mut c_void {
+        let f: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        f(obj, sel)
+    }
+
+    unsafe fn msg_isize_0(obj: *mut c_void, sel: *mut c_void) -> isize {
+        let f: extern "C" fn(*mut c_void, *mut c_void) -> isize =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        f(obj, sel)
+    }
+
+    unsafe fn msg_usize_0(obj: *mut c_void, sel: *mut c_void) -> usize {
+        let f: extern "C" fn(*mut c_void, *mut c_void) -> usize =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        f(obj, sel)
+    }
+
+    unsafe fn msg_cstr_0(obj: *mut c_void, sel: *mut c_void) -> *const c_char {
+        let f: extern "C" fn(*mut c_void, *mut c_void) -> *const c_char =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        f(obj, sel)
+    }
+
+    unsafe fn msg_bytes_0(obj: *mut c_void, sel: *mut c_void) -> *const u8 {
+        let f: extern "C" fn(*mut c_void, *mut c_void) -> *const u8 =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        f(obj, sel)
+    }
+
+    unsafe fn msg_ptr_usize(obj: *mut c_void, sel: *mut c_void, arg: usize) -> *mut c_void {
+        let f: extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        f(obj, sel, arg)
+    }
+
+    unsafe fn msg_ptr_ptr(obj: *mut c_void, sel: *mut c_void, arg: *mut c_void) -> *mut c_void {
+        let f: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        f(obj, sel, arg)
+    }
+
+    unsafe fn msg_ptr_cstr(obj: *mut c_void, sel: *mut c_void, arg: *const c_char) -> *mut c_void {
+        let f: extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        f(obj, sel, arg)
+    }
+
+    unsafe fn msg_ptr_bytes_len(
+        obj: *mut c_void,
+        sel: *mut c_void,
+        bytes: *const u8,
+        len: usize,
+    ) -> *mut c_void {
+        let f: extern "C" fn(*mut c_void, *mut c_void, *const u8, usize) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        f(obj, sel, bytes, len)
+    }
+
+    unsafe fn msg_bool_ptr(obj: *mut c_void, sel: *mut c_void, arg: *mut c_void) -> bool {
+        let f: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> bool =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        f(obj, sel, arg)
+    }
+
+    unsafe fn msg_bool_ptr_ptr(
+        obj: *mut c_void,
+        sel: *mut c_void,
+        a: *mut c_void,
+        b: *mut c_void,
+    ) -> bool {
+        let f: extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void) -> bool =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        f(obj, sel, a, b)
+    }
+
+    unsafe fn msg_void_ptr(obj: *mut c_void, sel: *mut c_void, arg: *mut c_void) {
+        let f: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        f(obj, sel, arg);
+    }
+
+    unsafe fn msg_void_0(obj: *mut c_void, sel: *mut c_void) {
+        let f: extern "C" fn(*mut c_void, *mut c_void) =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        f(obj, sel);
+    }
+
+    unsafe fn with_autorelease_pool<T>(f: impl FnOnce() -> T) -> T {
+        let pool_cls = objc_getClass(b"NSAutoreleasePool\0".as_ptr().cast::<c_char>());
+        let pool = if !pool_cls.is_null() {
+            let alloc = msg_ptr_0(
+                pool_cls,
+                sel_registerName(b"alloc\0".as_ptr().cast::<c_char>()),
+            );
+            if !alloc.is_null() {
+                msg_ptr_0(alloc, sel_registerName(b"init\0".as_ptr().cast::<c_char>()))
+            } else {
+                ptr::null_mut()
             }
-            if !k_pid.is_null() {
-                CFRelease(k_pid as *mut c_void);
-            }
-            if !k_owner.is_null() {
-                CFRelease(k_owner as *mut c_void);
-            }
-            CFRelease(list as *mut c_void);
-            result
+        } else {
+            ptr::null_mut()
+        };
+        let out = f();
+        if !pool.is_null() {
+            msg_void_0(pool, sel_registerName(b"drain\0".as_ptr().cast::<c_char>()));
+        }
+        out
+    }
+
+    unsafe fn general_pasteboard() -> *mut c_void {
+        let cls = objc_getClass(b"NSPasteboard\0".as_ptr().cast::<c_char>());
+        if cls.is_null() {
+            return ptr::null_mut();
+        }
+        msg_ptr_0(
+            cls,
+            sel_registerName(b"generalPasteboard\0".as_ptr().cast::<c_char>()),
+        )
+    }
+
+    unsafe fn ns_string_from_rust(s: &str) -> *mut c_void {
+        let Ok(cstr) = CString::new(s) else {
+            return ptr::null_mut();
+        };
+        let cls = objc_getClass(b"NSString\0".as_ptr().cast::<c_char>());
+        if cls.is_null() {
+            return ptr::null_mut();
+        }
+        msg_ptr_cstr(
+            cls,
+            sel_registerName(b"stringWithUTF8String:\0".as_ptr().cast::<c_char>()),
+            cstr.as_ptr(),
+        )
+    }
+
+    pub fn pasteboard_change_count() -> Option<isize> {
+        unsafe {
+            with_autorelease_pool(|| {
+                let pb = general_pasteboard();
+                if pb.is_null() {
+                    return None;
+                }
+                Some(msg_isize_0(
+                    pb,
+                    sel_registerName(b"changeCount\0".as_ptr().cast::<c_char>()),
+                ))
+            })
+        }
+    }
+
+    /// Snapshot all NSPasteboard items and all UTI representations (text, images, RTF, files).
+    pub fn snapshot_pasteboard() -> PasteboardSnapshot {
+        unsafe {
+            with_autorelease_pool(|| {
+                let pb = general_pasteboard();
+                if pb.is_null() {
+                    return PasteboardSnapshot::Unreadable(
+                        "NSPasteboard.generalPasteboard unavailable".to_string(),
+                    );
+                }
+                let items = msg_ptr_0(
+                    pb,
+                    sel_registerName(b"pasteboardItems\0".as_ptr().cast::<c_char>()),
+                );
+                if items.is_null() {
+                    return PasteboardSnapshot::Empty;
+                }
+                let sel_count = sel_registerName(b"count\0".as_ptr().cast::<c_char>());
+                let sel_obj_at = sel_registerName(b"objectAtIndex:\0".as_ptr().cast::<c_char>());
+                let sel_types = sel_registerName(b"types\0".as_ptr().cast::<c_char>());
+                let sel_data_for = sel_registerName(b"dataForType:\0".as_ptr().cast::<c_char>());
+                let sel_utf8 = sel_registerName(b"UTF8String\0".as_ptr().cast::<c_char>());
+                let sel_len = sel_registerName(b"length\0".as_ptr().cast::<c_char>());
+                let sel_bytes = sel_registerName(b"bytes\0".as_ptr().cast::<c_char>());
+
+                let item_count = msg_usize_0(items, sel_count);
+                if item_count == 0 {
+                    return PasteboardSnapshot::Empty;
+                }
+                let mut saved_items = Vec::with_capacity(item_count);
+                for i in 0..item_count {
+                    let item = msg_ptr_usize(items, sel_obj_at, i);
+                    if item.is_null() {
+                        continue;
+                    }
+                    let types = msg_ptr_0(item, sel_types);
+                    if types.is_null() {
+                        continue;
+                    }
+                    let type_count = msg_usize_0(types, sel_count);
+                    let mut reps = Vec::with_capacity(type_count);
+                    for j in 0..type_count {
+                        let uti_obj = msg_ptr_usize(types, sel_obj_at, j);
+                        if uti_obj.is_null() {
+                            continue;
+                        }
+                        let uti_cstr = msg_cstr_0(uti_obj, sel_utf8);
+                        if uti_cstr.is_null() {
+                            continue;
+                        }
+                        let uti = CStr::from_ptr(uti_cstr).to_string_lossy().into_owned();
+                        let ns_data = msg_ptr_ptr(item, sel_data_for, uti_obj);
+                        if ns_data.is_null() {
+                            continue;
+                        }
+                        let len = msg_usize_0(ns_data, sel_len);
+                        let ptr = msg_bytes_0(ns_data, sel_bytes);
+                        let bytes = if len > 0 && !ptr.is_null() {
+                            std::slice::from_raw_parts(ptr, len).to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        reps.push((uti, bytes));
+                    }
+                    if !reps.is_empty() {
+                        saved_items.push(reps);
+                    }
+                }
+                if saved_items.is_empty() {
+                    PasteboardSnapshot::Unreadable(
+                        "pasteboard items present but no representations could be read".to_string(),
+                    )
+                } else {
+                    PasteboardSnapshot::Items(saved_items)
+                }
+            })
+        }
+    }
+
+    pub fn write_pasteboard_text(text: &str) -> Result<isize, String> {
+        unsafe {
+            with_autorelease_pool(|| {
+                let pb = general_pasteboard();
+                if pb.is_null() {
+                    return Err("NSPasteboard.generalPasteboard unavailable".to_string());
+                }
+                let _ = msg_isize_0(
+                    pb,
+                    sel_registerName(b"clearContents\0".as_ptr().cast::<c_char>()),
+                );
+                let ns_text = ns_string_from_rust(text);
+                let ns_uti = ns_string_from_rust("public.utf8-plain-text");
+                if ns_text.is_null() || ns_uti.is_null() {
+                    return Err("failed allocating NSString for macOS pasteboard".to_string());
+                }
+                let ok = msg_bool_ptr_ptr(
+                    pb,
+                    sel_registerName(b"setString:forType:\0".as_ptr().cast::<c_char>()),
+                    ns_text,
+                    ns_uti,
+                );
+                if !ok {
+                    return Err("NSPasteboard.setString:forType: failed".to_string());
+                }
+                Ok(msg_isize_0(
+                    pb,
+                    sel_registerName(b"changeCount\0".as_ptr().cast::<c_char>()),
+                ))
+            })
+        }
+    }
+
+    pub fn restore_pasteboard(snapshot: &PasteboardSnapshot) -> Result<(), String> {
+        unsafe {
+            with_autorelease_pool(|| {
+                let pb = general_pasteboard();
+                if pb.is_null() {
+                    return Err("NSPasteboard.generalPasteboard unavailable".to_string());
+                }
+                match snapshot {
+                    PasteboardSnapshot::Empty => {
+                        let _ = msg_isize_0(
+                            pb,
+                            sel_registerName(b"clearContents\0".as_ptr().cast::<c_char>()),
+                        );
+                        Ok(())
+                    }
+                    PasteboardSnapshot::Unreadable(reason) => Err(format!(
+                        "previous clipboard could not be captured before paste ({reason})"
+                    )),
+                    PasteboardSnapshot::Items(saved_items) => {
+                        let _ = msg_isize_0(
+                            pb,
+                            sel_registerName(b"clearContents\0".as_ptr().cast::<c_char>()),
+                        );
+                        let arr_cls = objc_getClass(b"NSMutableArray\0".as_ptr().cast::<c_char>());
+                        let item_cls =
+                            objc_getClass(b"NSPasteboardItem\0".as_ptr().cast::<c_char>());
+                        let data_cls = objc_getClass(b"NSData\0".as_ptr().cast::<c_char>());
+                        if arr_cls.is_null() || item_cls.is_null() || data_cls.is_null() {
+                            return Err(
+                                "AppKit/Foundation pasteboard classes unavailable".to_string()
+                            );
+                        }
+                        let ns_arr = msg_ptr_usize(
+                            arr_cls,
+                            sel_registerName(b"arrayWithCapacity:\0".as_ptr().cast::<c_char>()),
+                            saved_items.len(),
+                        );
+                        let sel_alloc = sel_registerName(b"alloc\0".as_ptr().cast::<c_char>());
+                        let sel_init = sel_registerName(b"init\0".as_ptr().cast::<c_char>());
+                        let sel_autorelease =
+                            sel_registerName(b"autorelease\0".as_ptr().cast::<c_char>());
+                        let sel_data_bytes =
+                            sel_registerName(b"dataWithBytes:length:\0".as_ptr().cast::<c_char>());
+                        let sel_set_data =
+                            sel_registerName(b"setData:forType:\0".as_ptr().cast::<c_char>());
+                        let sel_add_obj =
+                            sel_registerName(b"addObject:\0".as_ptr().cast::<c_char>());
+
+                        for reps in saved_items {
+                            let raw_item = msg_ptr_0(item_cls, sel_alloc);
+                            let item = msg_ptr_0(raw_item, sel_init);
+                            if item.is_null() {
+                                continue;
+                            }
+                            let item = msg_ptr_0(item, sel_autorelease);
+                            for (uti, bytes) in reps {
+                                let ns_uti = ns_string_from_rust(uti);
+                                if ns_uti.is_null() {
+                                    continue;
+                                }
+                                let ns_data = msg_ptr_bytes_len(
+                                    data_cls,
+                                    sel_data_bytes,
+                                    bytes.as_ptr(),
+                                    bytes.len(),
+                                );
+                                if !ns_data.is_null() {
+                                    let _ = msg_bool_ptr_ptr(item, sel_set_data, ns_data, ns_uti);
+                                }
+                            }
+                            msg_void_ptr(ns_arr, sel_add_obj, item);
+                        }
+                        let ok = msg_bool_ptr(
+                            pb,
+                            sel_registerName(b"writeObjects:\0".as_ptr().cast::<c_char>()),
+                            ns_arr,
+                        );
+                        if !ok {
+                            return Err("NSPasteboard.writeObjects: failed".to_string());
+                        }
+                        Ok(())
+                    }
+                }
+            })
         }
     }
 
@@ -1732,14 +2189,14 @@ mod tests {
     #[test]
     fn formats_stable_macos_window_ids() {
         assert_eq!(
-            format_macos_window_id(4242, 9001).as_deref(),
-            Some("macos:4242:9001")
+            format_macos_window_id(4242, 0x2329).as_deref(),
+            Some("macos:4242:2329")
         );
         assert_ne!(
-            format_macos_window_id(4242, 9001),
-            format_macos_window_id(4242, 9002)
+            format_macos_window_id(4242, 0x2329),
+            format_macos_window_id(4242, 0x232a)
         );
-        assert_eq!(format_macos_window_id(0, 9001), None);
+        assert_eq!(format_macos_window_id(0, 0x2329), None);
         assert_eq!(format_macos_window_id(4242, 0), None);
     }
 
@@ -1835,15 +2292,26 @@ if [ "$1" = "--clear" ]; then
   rm -f "$STATE/data" "$STATE/mime"
   exit 0
 fi
+BLOCKING=0
 MIME="text/plain;charset=utf-8"
-if [ "$1" = "--type" ]; then
-  MIME="$2"
-fi
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --foreground|--paste-once) BLOCKING=1 ;;
+    --type) MIME="$2"; shift ;;
+  esac
+  shift
+done
 cat > "$STATE/data"
 printf '%s\n' "$MIME" > "$STATE/mime"
 if [ -f "$STATE/switch_focus_on_copy" ]; then
   printf '{{"address":"0xBBB","class":"Slack"}}\n' > "$STATE/window_json"
   rm -f "$STATE/switch_focus_on_copy"
+fi
+if [ "$BLOCKING" = "1" ] && [ -f "$STATE/blocking_paste_once" ]; then
+  while [ ! -f "$STATE/paste_consumed" ]; do
+    sleep 0.02
+  done
+  rm -f "$STATE/data" "$STATE/mime" "$STATE/paste_consumed"
 fi
 "#
             ),
@@ -1862,10 +2330,21 @@ fi
 if [ -f "$STATE/fail_paste" ]; then
   exit 1
 fi
+if [ -f "$STATE/slow_reader_700ms" ]; then
+  (
+    sleep 0.7
+    cat "$STATE/data" > "$STATE/slow_received"
+    touch "$STATE/paste_consumed"
+  ) >/dev/null 2>&1 &
+  exit 0
+fi
 if [ -f "$STATE/user_copy_during_paste" ]; then
   printf 'user-new-copy' > "$STATE/data"
   printf 'text/plain;charset=utf-8\n' > "$STATE/mime"
+  touch "$STATE/paste_consumed"
+  exit 0
 fi
+touch "$STATE/paste_consumed"
 exit 0
 "#
             ),
@@ -1900,11 +2379,16 @@ echo "wtype" >> "$STATE/paste_calls"
         fs::write(state_dir.join("window_json"), win_a_json).expect("write win_a");
         let win_a = parse_hyprctl_active_window(win_a_json);
 
+        // Enable real Wayland blocking `--foreground --paste-once` simulation for fast tests.
+        fs::write(state_dir.join("blocking_paste_once"), b"1").expect("blocking flag");
+
         // 1. Empty clipboard must be cleared after paste (no lingering dictated text).
+        let _ = fs::remove_file(state_dir.join("paste_consumed"));
         inject_text("secret dictation", Some(&win_a), true).expect("empty clipboard paste");
         assert!(!state_dir.join("data").exists());
 
         // 2. Binary PNG clipboard must be restored with its MIME type.
+        let _ = fs::remove_file(state_dir.join("paste_consumed"));
         let png_bytes = b"\x89PNG\r\n\x1a\nfake-image-bytes";
         fs::write(state_dir.join("data"), png_bytes).expect("write png");
         fs::write(state_dir.join("mime"), "image/png\n").expect("write mime");
@@ -1920,7 +2404,35 @@ echo "wtype" >> "$STATE/paste_calls"
             "image/png"
         );
 
-        // 3. User copy during paste wait must not be overwritten by old clipboard.
+        // 3. Slow destination reading after 700 ms must receive transcript, not old clipboard
+        //    (tested under both blocking `--paste-once` and non-blocking fallback modes).
+        for mode_blocking in [true, false] {
+            let _ = fs::remove_file(state_dir.join("paste_consumed"));
+            let _ = fs::remove_file(state_dir.join("slow_received"));
+            if mode_blocking {
+                fs::write(state_dir.join("blocking_paste_once"), b"1").expect("blocking");
+            } else {
+                let _ = fs::remove_file(state_dir.join("blocking_paste_once"));
+            }
+            fs::write(state_dir.join("data"), b"previous clipboard").expect("prev");
+            fs::write(state_dir.join("mime"), "text/plain;charset=utf-8\n").expect("mime");
+            fs::write(state_dir.join("slow_reader_700ms"), b"1").expect("slow flag");
+            inject_text("slow target transcript", Some(&win_a), true).expect("slow paste");
+            assert_eq!(
+                fs::read_to_string(state_dir.join("slow_received")).expect("slow received"),
+                "slow target transcript"
+            );
+            assert_eq!(
+                fs::read_to_string(state_dir.join("data")).expect("restored after slow read"),
+                "previous clipboard"
+            );
+            let _ = fs::remove_file(state_dir.join("slow_reader_700ms"));
+        }
+        fs::write(state_dir.join("blocking_paste_once"), b"1").expect("restore blocking flag");
+
+        // 4. User copy during paste wait must not be overwritten by old clipboard.
+        let _ = fs::remove_file(state_dir.join("paste_consumed"));
+        let _ = fs::remove_file(state_dir.join("blocking_paste_once"));
         fs::write(state_dir.join("data"), b"old clipboard").expect("old clip");
         fs::write(state_dir.join("mime"), "text/plain;charset=utf-8\n").expect("mime");
         fs::write(state_dir.join("user_copy_during_paste"), b"1").expect("flag");
@@ -1930,8 +2442,10 @@ echo "wtype" >> "$STATE/paste_calls"
             "user-new-copy"
         );
         let _ = fs::remove_file(state_dir.join("user_copy_during_paste"));
+        fs::write(state_dir.join("blocking_paste_once"), b"1").expect("blocking");
 
-        // 4. Failed paste must NOT restore old clipboard over the transcript.
+        // 5. Failed paste must NOT restore old clipboard over the transcript.
+        let _ = fs::remove_file(state_dir.join("paste_consumed"));
         fs::write(state_dir.join("data"), b"previous text").expect("prev text");
         fs::write(state_dir.join("mime"), "text/plain;charset=utf-8\n").expect("mime");
         fs::write(state_dir.join("fail_paste"), b"1").expect("fail flag");
@@ -1944,8 +2458,9 @@ echo "wtype" >> "$STATE/paste_calls"
         );
         let _ = fs::remove_file(state_dir.join("fail_paste"));
 
-        // 5. Focus change during clipboard write must block paste completely.
+        // 6. Focus change during clipboard write must block paste completely.
         let _ = fs::remove_file(state_dir.join("paste_calls"));
+        let _ = fs::remove_file(state_dir.join("paste_consumed"));
         fs::write(state_dir.join("window_json"), win_a_json).expect("reset win_a");
         fs::write(state_dir.join("switch_focus_on_copy"), b"1").expect("switch flag");
         let err = inject_text("private message", Some(&win_a), true)
@@ -1957,8 +2472,9 @@ echo "wtype" >> "$STATE/paste_calls"
             "private message"
         );
 
-        // 6. Focus change between failed ydotool and fallback wtype must abort wtype.
+        // 7. Focus change between failed ydotool and fallback wtype must abort wtype.
         let _ = fs::remove_file(state_dir.join("paste_calls"));
+        let _ = fs::remove_file(state_dir.join("paste_consumed"));
         fs::write(state_dir.join("window_json"), win_a_json).expect("reset win_a");
         fs::write(state_dir.join("switch_focus_on_ydotool_fail"), b"1").expect("switch fallback");
         let err = inject_text("fallback guard", Some(&win_a), true)
@@ -1971,7 +2487,7 @@ echo "wtype" >> "$STATE/paste_calls"
             "ydotool"
         );
 
-        // 7. Failed clipboard snapshot must NOT be treated as empty (must not clear).
+        // 8. Failed clipboard snapshot must NOT be treated as empty (must not clear).
         fs::write(state_dir.join("window_json"), win_a_json).expect("reset win_a");
         fs::write(state_dir.join("fail_snapshot"), b"1").expect("fail snapshot");
         assert!(matches!(
@@ -1980,8 +2496,41 @@ echo "wtype" >> "$STATE/paste_calls"
         ));
         let _ = fs::remove_file(state_dir.join("fail_snapshot"));
 
-        // 8. Wayland must NOT fall back to X11 xdotool when compositor tools fail.
+        // 9. KDE window query uses single getactivewindow + explicit window-ID classname lookup,
+        //    and pre-paste recheck uses only a single getactivewindow command.
         std::env::remove_var("HYPRLAND_INSTANCE_SIGNATURE");
+        write_script(
+            "kdotool",
+            &format!(
+                r#"#!/bin/sh
+STATE="{state_str}"
+echo "$*" >> "$STATE/kdotool_calls"
+if [ "$1" = "getactivewindow" ] && [ "$#" -eq 1 ]; then
+  echo "kde-win-1"
+  exit 0
+fi
+if [ "$1" = "getwindowclassname" ] && [ "$2" = "kde-win-1" ]; then
+  echo "org.kde.kate"
+  exit 0
+fi
+exit 1
+"#
+            ),
+        );
+        let kde_win = active_window();
+        assert_eq!(kde_win.window_id.as_deref(), Some("kde:kde-win-1"));
+        assert_eq!(kde_win.app_name.as_deref(), Some("org.kde.kate"));
+        let _ = fs::remove_file(state_dir.join("kdotool_calls"));
+        assert_eq!(active_window_id_only().as_deref(), Some("kde:kde-win-1"));
+        assert_eq!(
+            fs::read_to_string(state_dir.join("kdotool_calls"))
+                .expect("kdotool log")
+                .trim(),
+            "getactivewindow"
+        );
+        let _ = fs::remove_file(bin_dir.join("kdotool"));
+
+        // 10. Wayland must NOT fall back to X11 xdotool when compositor tools fail.
         let wayland_unknown = active_window();
         assert_eq!(wayland_unknown.window_id, None);
 

@@ -224,6 +224,12 @@ def test_discovery_rejects_mismatched_issuer_and_cross_origin_jwks_uri(
         verifier.verify(_token(private_key, server.issuer))
     assert raised.value.status_code == 503
 
+    # Trailing-slash issuer mismatch must also fail discovery consistently with JWT iss validation.
+    server.advertised_issuer = f"{server.issuer}/"
+    with pytest.raises(HTTPException) as raised:
+        verifier.verify(_token(private_key, server.issuer))
+    assert raised.value.status_code == 503
+
     # Remote HTTPS issuer must not allow discovery to redirect to loopback or another origin.
     for bad_jwks in (
         "http://127.0.0.1:8090/jwks.json",

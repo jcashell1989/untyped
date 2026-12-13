@@ -143,13 +143,9 @@ class TokenVerifier:
                 status_code=503, detail="OIDC authentication is misconfigured"
             )
 
-        # OpenID Connect Discovery 1.0 §4.3: returned issuer must match configured issuer.
+        # OpenID Connect Discovery 1.0 §4.3: returned issuer must literally match configured issuer.
         discovered_issuer = payload.get("issuer")
-        if (
-            not isinstance(discovered_issuer, str)
-            or not discovered_issuer.strip()
-            or discovered_issuer.rstrip("/") != issuer.rstrip("/")
-        ):
+        if not isinstance(discovered_issuer, str) or discovered_issuer != issuer:
             self._drop_cached_keys()
             raise HTTPException(
                 status_code=503, detail="OIDC authentication is misconfigured"
