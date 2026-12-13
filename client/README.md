@@ -50,7 +50,7 @@ Then sign with that identity (or an Apple Developer ID Application certificate):
 - **nix-darwin:** set `services.untyped.codeSignIdentity = "Untyped Local Code Signing";`
 - **Manual build:** `./scripts/build-macos-app.sh --sign-identity="Untyped Local Code Signing" --install-launch-agent`
 
-After granting permissions once for the certificate-signed `Untyped.app`, macOS anchors TCC to `identifier "dev.untyped.client" and certificate leaf = H"..."`, so future binary upgrades keep all grants automatically.
+After granting permissions once for the certificate-signed `Untyped.app`, macOS anchors TCC to `identifier "dev.untyped.client" and certificate leaf = H"..."`, so future binary upgrades keep all grants automatically. If you previously ran `untyped login` with an ad-hoc build, run `untyped logout && untyped login` once after switching to your signing certificate so the Keychain entry is recreated under the new certificate ACL (avoiding Keychain password prompts on future upgrades).
 
 ### Push-to-talk behavior on macOS
 
