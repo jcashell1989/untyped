@@ -335,6 +335,18 @@ pub fn has_stored_session(cfg: &ClientConfig) -> bool {
     matches!(load_tokens_for_config(cfg), Ok(Some(_)))
 }
 
+/// Return the stored access token for `cfg` without performing network I/O or login.
+/// Used by `untyped status` so `/readyz` works behind Bearer-gated reverse proxies
+/// while keeping tokens strictly scoped to the configured gateway and OIDC identity.
+pub fn stored_access_token(cfg: &ClientConfig) -> Option<String> {
+    let tokens = load_tokens_for_config(cfg).ok()??;
+    if tokens.access_token.trim().is_empty() {
+        None
+    } else {
+        Some(tokens.access_token)
+    }
+}
+
 fn open_browser(url: &str) -> Result<(), String> {
     validate_secure_endpoint_url(url, "authorization URL")?;
     #[cfg(target_os = "macos")]

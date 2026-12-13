@@ -162,6 +162,14 @@ pub fn dictate_wav(
 }
 
 pub fn check_gateway_health(cfg: &ClientConfig) -> GatewayHealth {
+    let bearer = auth::stored_access_token(cfg);
+    check_gateway_health_with_token(cfg, bearer.as_deref())
+}
+
+fn check_gateway_health_with_token(
+    cfg: &ClientConfig,
+    bearer_token: Option<&str>,
+) -> GatewayHealth {
     let gateway_url = match auth::validate_secure_endpoint_url(&cfg.gateway_url, "gateway_url") {
         Ok(url) => url,
         Err(err) => return GatewayHealth::Unreachable(err),
@@ -173,12 +181,21 @@ pub fn check_gateway_health(cfg: &ClientConfig) -> GatewayHealth {
             .max_redirects(0)
             .build(),
     );
-    match agent.get(&url).call() {
+    let mut req = agent.get(&url);
+    if let Some(token) = bearer_token.filter(|t| !t.trim().is_empty()) {
+        req = req.header("Authorization", &format!("Bearer {token}"));
+    }
+    match req.call() {
         Ok(mut resp) => {
             let status_code = resp.status().as_u16();
             if (300..400).contains(&status_code) {
+                let hint = if bearer_token.is_some() {
+                    "exempt /readyz from reverse-proxy login"
+                } else {
+                    "sign in with `untyped login` or exempt /readyz from reverse-proxy login"
+                };
                 return GatewayHealth::NotReady(format!(
-                    "online, readiness redirected (HTTP {status_code}; exempt /readyz from reverse-proxy login)"
+                    "online, readiness redirected (HTTP {status_code}; {hint})"
                 ));
             }
             if status_code != 200 {
@@ -354,9 +371,47 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            check_gateway_health(&redirect_302_cfg),
+            check_gateway_health_with_token(&redirect_302_cfg, None),
             GatewayHealth::NotReady(msg) if msg.contains("HTTP 302") && msg.contains("/readyz")
         ));
+
+        // Bearer-gated edge proxy: returns 302 without Authorization header, 200 ready with Bearer.
+        let bearer_listener = TcpListener::bind("127.0.0.1:0").expect("bind bearer probe");
+        let bearer_addr = bearer_listener.local_addr().expect("bearer addr");
+        thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = bearer_listener.accept() {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req_text = String::from_utf8_lossy(&buf[..n]);
+                    let has_bearer = req_text
+                        .lines()
+                        .any(|line| line.eq_ignore_ascii_case("Authorization: Bearer test-jwt"));
+                    let (status, body) = if has_bearer {
+                        ("200 OK", r#"{"status":"ready"}"#)
+                    } else {
+                        ("302 Found", "<a href=\"https://auth.example.com\">302</a>")
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+        let bearer_cfg = ClientConfig {
+            gateway_url: format!("http://{bearer_addr}"),
+            ..Default::default()
+        };
+        assert!(matches!(
+            check_gateway_health_with_token(&bearer_cfg, None),
+            GatewayHealth::NotReady(msg) if msg.contains("HTTP 302")
+        ));
+        assert_eq!(
+            check_gateway_health_with_token(&bearer_cfg, Some("test-jwt")),
+            GatewayHealth::Ready
+        );
 
         let wrong_status_cfg = ClientConfig {
             gateway_url: spawn_once("200 OK", r#"{"status":"not_ready"}"#),
