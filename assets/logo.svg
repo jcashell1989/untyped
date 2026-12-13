@@ -1,0 +1,124 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" fill="none" role="img" aria-label="untyped logo">
+  <style>
+    .ink { stroke: #1E293B; }
+    .accent { fill: #EA580C; }
+    .accent-hi { fill: #FB923C; }
+    .wave { stroke: #EA580C; }
+    @media (prefers-color-scheme: dark) {
+      .accent { fill: #F97316; }
+      .accent-hi { fill: #FDBA74; }
+      .wave { stroke: #F97316; }
+    }
+  </style>
+
+  <defs>
+    <!-- Clip for coral-orange outer keycap base housing -->
+    <clipPath id="outer-housing-clip">
+      <path d="
+        M 74 28
+        L 182 28
+        A 18 18 0 0 1 194.7 33.3
+        L 225.7 64.3
+        Q 231 69.6 231 77
+        L 231 206
+        Q 231 228 209 228
+        L 47 228
+        Q 25 228 25 206
+        L 25 77
+        Q 25 69.6 30.3 64.3
+        L 61.3 33.3
+        A 18 18 0 0 1 74 28
+        Z" />
+    </clipPath>
+    <!-- Clip for sculpted inner beveled keycap skirt -->
+    <clipPath id="inner-skirt-clip">
+      <path d="
+        M 74 28
+        L 182 28
+        A 18 18 0 0 1 194.7 33.3
+        L 218 56.6
+        L 218 198
+        Q 218 214 202 214
+        L 54 214
+        Q 38 214 38 198
+        L 38 56.6
+        L 61.3 33.3
+        A 18 18 0 0 1 74 28
+        Z" />
+    </clipPath>
+  </defs>
+
+  <!-- ==================== CORAL-ORANGE OUTER KEYCAP RIM ==================== -->
+  <g clip-path="url(#outer-housing-clip)">
+    <rect x="20" y="24" width="216" height="208" class="accent" />
+    <!-- Subtle lighter coral highlight along left rim & bottom-left corner -->
+    <polygon points="20,52 44,52 44,208 58,232 20,232" class="accent-hi" />
+  </g>
+
+  <!-- ==================== SCULPTED BEVELED KEYCAP SKIRT ==================== -->
+  <g clip-path="url(#inner-skirt-clip)">
+    <!-- Bottom front bevel warm peach fill -->
+    <rect x="34" y="26" width="188" height="192" fill="#FFEDD5" />
+    <!-- Left bevel bright warm cream highlight -->
+    <polygon points="34,26 57,26 57,168 38,205 34,205" fill="#FFF7ED" />
+    <!-- Bottom-left corner transition facet -->
+    <polygon points="57,168 70,174 52,216 38,205" fill="#FFE6C7" />
+    <!-- Right bevel warm apricot shadow -->
+    <polygon points="199,26 222,26 222,205 218,205 199,168" fill="#FED7AA" />
+    <!-- Bottom-right corner deeper apricot shadow -->
+    <polygon points="199,168 186,174 204,216 218,205" fill="#FDBA74" />
+  </g>
+
+  <!-- Inner skirt divider (open U-path so top diagonal edges keep a single crisp stroke) -->
+  <path class="ink" d="
+    M 38 56.6
+    L 38 198
+    Q 38 214 54 214
+    L 202 214
+    Q 218 214 218 198
+    L 218 56.6" stroke-width="6.2" stroke-linejoin="round" stroke-linecap="butt" />
+
+  <!-- Outer housing contour -->
+  <path class="ink" d="
+    M 74 28
+    L 182 28
+    A 18 18 0 0 1 194.7 33.3
+    L 225.7 64.3
+    Q 231 69.6 231 77
+    L 231 206
+    Q 231 228 209 228
+    L 47 228
+    Q 25 228 25 206
+    L 25 77
+    Q 25 69.6 30.3 64.3
+    L 61.3 33.3
+    A 18 18 0 0 1 74 28
+    Z" stroke-width="7" stroke-linejoin="round" />
+
+  <!-- ==================== TOP WHITE KEYCAP FACE ==================== -->
+  <rect class="ink" x="56" y="28" width="144" height="146" rx="18" fill="#FFFFFF" stroke-width="6.8" />
+
+  <!-- ==================== MICROPHONE LEGEND ON KEY FACE ==================== -->
+  <!-- Flanking acoustic soundwaves -->
+  <path class="wave" d="M 89 82 A 40 40 0 0 0 89 108" stroke-width="6.2" stroke-linecap="round" />
+  <path class="wave" d="M 77 73 A 52 52 0 0 0 77 117" stroke-width="6.2" stroke-linecap="round" />
+
+  <path class="wave" d="M 167 82 A 40 40 0 0 1 167 108" stroke-width="6.2" stroke-linecap="round" />
+  <path class="wave" d="M 179 73 A 52 52 0 0 1 179 117" stroke-width="6.2" stroke-linecap="round" />
+
+  <!-- Microphone U-cradle, stem, and stand base -->
+  <path class="ink" d="M 99 96 A 29 29 0 0 0 157 96" stroke-width="6.8" stroke-linecap="round" />
+  <line class="ink" x1="128" y1="125" x2="128" y2="145" stroke-width="6.8" stroke-linecap="round" />
+  <line class="ink" x1="111" y1="145" x2="145" y2="145" stroke-width="6.8" stroke-linecap="round" />
+
+  <!-- Coral-orange studio microphone capsule -->
+  <rect class="accent ink" x="110" y="51" width="36" height="63" rx="18" stroke-width="6.5" />
+
+  <!-- Crisp horizontal grille notches on capsule -->
+  <g class="ink" stroke-width="5.8" stroke-linecap="round">
+    <line x1="111" y1="72" x2="120" y2="72" />
+    <line x1="111" y1="83" x2="120" y2="83" />
+    <line x1="136" y1="72" x2="145" y2="72" />
+    <line x1="136" y1="83" x2="145" y2="83" />
+  </g>
+</svg>
