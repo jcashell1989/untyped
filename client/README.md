@@ -38,6 +38,20 @@ Grant permissions in **System Settings → Privacy & Security** on first use:
 - **Microphone** (for `Untyped.app`)
 - **Accessibility** and **Input Monitoring** (for push-to-talk `CGEventTap` + `Cmd+V` paste)
 
+### Keeping macOS permissions across upgrades
+
+Ad-hoc signatures (`codesign --sign -`) pin macOS TCC grants to the exact binary hash (`cdhash`), so unrelated `nix-darwin` rebuilds keep permissions intact, but any new Untyped binary resets them. To make Microphone, Accessibility, and Input Monitoring persist across **every** Untyped upgrade without an Apple Developer account, create a trusted local Code Signing certificate once in `/Library/Keychains/System.keychain`:
+
+```sh
+./scripts/setup-macos-signing-cert.sh "Untyped Local Code Signing"
+```
+
+Then sign with that identity (or an Apple Developer ID Application certificate):
+- **nix-darwin:** set `services.untyped.codeSignIdentity = "Untyped Local Code Signing";`
+- **Manual build:** `./scripts/build-macos-app.sh --sign-identity="Untyped Local Code Signing" --install-launch-agent`
+
+After granting permissions once for the certificate-signed `Untyped.app`, macOS anchors TCC to `identifier "dev.untyped.client" and certificate leaf = H"..."`, so future binary upgrades keep all grants automatically.
+
 ### Push-to-talk behavior on macOS
 
 - Default hotkey: **hold `Right Option`** (`right_option`) to record, release to transcribe and paste into the focused app.

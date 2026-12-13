@@ -77,6 +77,9 @@ imports = [ inputs.untyped.darwinModules.default ];
 
 services.untyped = {
   enable = true; # defaults `user` to `system.primaryUser`
+  # Optional: set to a local trusted Code Signing cert (see client/scripts/setup-macos-signing-cert.sh)
+  # or Developer ID cert so macOS TCC permissions survive every binary upgrade.
+  # codeSignIdentity = "Untyped Local Code Signing";
   settings = {
     gateway_url = "https://dictate.example.com";
     oidc_issuer = "https://auth.example.com";

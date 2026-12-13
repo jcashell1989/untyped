@@ -5,6 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CLIENT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 APP_DIR="${APP_DIR:-/Applications/Untyped.app}"
 BUNDLE_ID="${BUNDLE_ID:-dev.untyped.client}"
+SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 INSTALL_LAUNCH_AGENT="false"
 
 for arg in "$@"; do
@@ -18,8 +19,11 @@ for arg in "$@"; do
     --bundle-id=*)
       BUNDLE_ID="${arg#*=}"
       ;;
+    --sign-identity=*)
+      SIGN_IDENTITY="${arg#*=}"
+      ;;
     *)
-      echo "usage: $0 [--app-dir=/Applications/Untyped.app] [--bundle-id=dev.untyped.client] [--install-launch-agent]" >&2
+      echo "usage: $0 [--app-dir=/Applications/Untyped.app] [--bundle-id=dev.untyped.client] [--sign-identity=-] [--install-launch-agent]" >&2
       exit 2
       ;;
   esac
@@ -83,8 +87,14 @@ cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
 PLIST
 
 plutil -lint "${CONTENTS_DIR}/Info.plist" >/dev/null
-codesign --force --deep --sign - "${APP_DIR}"
-echo "Installed signed app bundle at ${APP_DIR}"
+if [[ "${SIGN_IDENTITY}" == "-" ]]; then
+  codesign --force --deep --sign - "${APP_DIR}"
+elif security find-identity -v -p codesigning /Library/Keychains/System.keychain 2>/dev/null | grep -Fq "${SIGN_IDENTITY}"; then
+  codesign --force --deep --keychain /Library/Keychains/System.keychain --sign "${SIGN_IDENTITY}" "${APP_DIR}"
+else
+  codesign --force --deep --sign "${SIGN_IDENTITY}" "${APP_DIR}"
+fi
+echo "Installed signed app bundle at ${APP_DIR} (identity: ${SIGN_IDENTITY})"
 
 if [[ "${INSTALL_LAUNCH_AGENT}" == "true" ]]; then
   PLIST_PATH="${HOME}/Library/LaunchAgents/${BUNDLE_ID}.plist"

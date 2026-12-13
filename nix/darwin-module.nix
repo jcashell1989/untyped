@@ -40,11 +40,12 @@ let
     </plist>
   '';
 
-  # Record the exact unsigned Nix store inputs so activation can detect real
-  # package/plist changes without comparing against the codesign-mutated binary.
+  # Record the exact unsigned Nix store inputs and signing identity so activation
+  # detects real package/plist/signing changes without comparing against the codesign-mutated binary.
   appStamp = pkgs.writeText "untyped-app-source" ''
     ${cfg.package}/bin/untyped
     ${infoPlist}
+    ${cfg.codeSignIdentity}
   '';
 
   # Wrapper on PATH that invokes the signed /Applications/Untyped.app binary so
@@ -79,6 +80,21 @@ in
       type = lib.types.strMatching "^[A-Za-z0-9.-]+$";
       default = "dev.untyped.client";
       description = "CFBundleIdentifier and launchd agent label.";
+    };
+
+    codeSignIdentity = lib.mkOption {
+      type = lib.types.str;
+      default = "-";
+      example = "Untyped Local Code Signing";
+      description = ''
+        macOS codesign identity used to sign Untyped.app.
+        Defaults to ad-hoc (`"-"`), which pins macOS TCC grants (Microphone, Accessibility,
+        Input Monitoring) to the exact binary hash (CDHash) so grants survive unchanged rebuilds
+        but reset whenever the Untyped binary changes. Set this to a trusted local Code Signing
+        certificate in `/Library/Keychains/System.keychain` (see
+        `client/scripts/setup-macos-signing-cert.sh`) or an Apple Developer ID Application
+        certificate so macOS TCC grants persist across every Untyped upgrade.
+      '';
     };
 
     logPath = lib.mkOption {
@@ -146,7 +162,14 @@ in
         /usr/bin/install -m 0755 -o root -g wheel "${cfg.package}/bin/untyped" "$tmp_app/Contents/MacOS/untyped"
         /usr/bin/install -m 0644 -o root -g wheel "${infoPlist}" "$tmp_app/Contents/Info.plist"
         /usr/bin/install -m 0644 -o root -g wheel "${appStamp}" "$tmp_app/Contents/Resources/nix-source"
-        /usr/bin/codesign --force --deep --sign - "$tmp_app"
+        untyped_sign_identity=${lib.escapeShellArg cfg.codeSignIdentity}
+        if [ "$untyped_sign_identity" = "-" ]; then
+          /usr/bin/codesign --force --deep --sign - "$tmp_app"
+        elif /usr/bin/security find-identity -v -p codesigning /Library/Keychains/System.keychain 2>/dev/null | /usr/bin/grep -Fq "$untyped_sign_identity"; then
+          /usr/bin/codesign --force --deep --keychain /Library/Keychains/System.keychain --sign "$untyped_sign_identity" "$tmp_app"
+        else
+          /usr/bin/codesign --force --deep --sign "$untyped_sign_identity" "$tmp_app"
+        fi
         /bin/chmod -R go-w,a+rX "$tmp_app"
         /bin/rm -rf -- "$untyped_app"
         /bin/mv "$tmp_app" "$untyped_app"
