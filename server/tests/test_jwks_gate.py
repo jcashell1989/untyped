@@ -39,13 +39,22 @@ class _JwksServer:
     """Loopback JWKS server; the gate is exercised over a real socket."""
 
     def __init__(self, document: object, status: int = 200) -> None:
-        body = json.dumps(document).encode()
+        key_set = json.dumps(document).encode()
+        self.discovery = False
         self.requests = 0
         server = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
                 server.requests += 1
+                body = key_set
+                if server.discovery:
+                    issuer = server.url.removesuffix("/jwks.json")
+                    if self.path == "/.well-known/openid-configuration":
+                        body = json.dumps({"issuer": issuer, "jwks_uri": issuer + "/certs"}).encode()
+                    elif self.path != "/certs":
+                        self.send_error(404)
+                        return
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -184,7 +193,8 @@ def test_jwks_gate_command_reports_an_unavailable_endpoint(
     )
     assert result.returncode == 1
     assert "jwks-gate: FAIL" in result.stderr
-    assert "127.0.0.1:1/jwks.json" in result.stderr
+    assert "OIDC key URL resolution failed" in result.stderr
+    assert "Traceback" not in result.stderr
 
 
 def test_jwks_gate_tls_context_verifies_strictly() -> None:
@@ -206,3 +216,17 @@ def test_jwks_gate_tls_context_verifies_strictly() -> None:
 def test_jwks_gate_rejects_unsafe_url_schemes(bad_url: str) -> None:
     with pytest.raises(jwks_gate.KeySetUnavailable):
         jwks_gate.fetch_jwks(bad_url)
+
+
+def test_gate_discovers_nonstandard_key_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    with _JwksServer({"keys": [public_jwk("RSA")]}) as server:
+        server.discovery = True
+        monkeypatch.setenv("OIDC_ISSUER", server.url.removesuffix("/jwks.json"))
+        monkeypatch.setenv("OIDC_AUDIENCE", "untyped-api")
+        monkeypatch.delenv("OIDC_JWKS_URL", raising=False)
+        assert jwks_gate.main([]) == 0
+        assert server.requests == 2
+
+        monkeypatch.setenv("OIDC_JWKS_URL", server.url.replace("/jwks.json", "/certs"))
+        assert jwks_gate.main([]) == 0
+        assert server.requests == 3

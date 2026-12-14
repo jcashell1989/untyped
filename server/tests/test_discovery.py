@@ -247,3 +247,22 @@ def test_discovery_rejects_mismatched_issuer_and_cross_origin_jwks_uri(
         )
         == "https://auth.example.com/realms/main/protocol/openid-connect/certs"
     )
+
+
+def test_corrected_discovery_document_recovers_without_restart(
+    issuer_server: tuple[Any, _OidcIssuerServer],
+) -> None:
+    private_key, server = issuer_server
+    server.advertised_jwks_uri = ""
+    verifier = TokenVerifier(Settings(oidc_issuer=server.issuer, oidc_audience=AUDIENCE))
+    token = _token(private_key, server.issuer)
+
+    with pytest.raises(HTTPException) as raised:
+        verifier.verify(token)
+    assert raised.value.status_code == 503
+    assert server.jwks_requests == 0
+
+    server.advertised_jwks_uri = None
+    assert verifier.verify(token)["sub"] == "alice"
+    assert server.discovery_requests == 2
+    assert server.jwks_requests == 1

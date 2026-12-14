@@ -17,7 +17,7 @@ never a key, a token or any other secret. Runs both as a deploy gate and as a
 test helper:
 
     python3 server/tests/jwks_gate.py --env-file /etc/untyped-gateway.env
-    check(issuer="https://auth.test", audience="untyped-api")
+    check("https://auth.test/jwks.json")
 """
 
 from __future__ import annotations
@@ -142,12 +142,19 @@ def jwks_url_from_settings(env_file: str | None) -> str:
                 name, sep, value = line.strip().partition("=")
                 if sep and name and not name.startswith("#"):
                     os.environ.setdefault(name, value)
-    from untyped_gateway.config import Settings  # same code path as requests
+    if __name__ == "__main__":
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from fastapi import HTTPException
+    from untyped_gateway.auth import TokenVerifier
+    from untyped_gateway.config import Settings
 
     settings = Settings.from_env()
     if not settings.oidc_issuer:
         raise KeySetUnavailable("OIDC_ISSUER is not configured")
-    return settings.jwks_url
+    try:
+        return TokenVerifier(settings).resolve_jwks_url()
+    except HTTPException as error:
+        raise KeySetUnavailable(f"OIDC key URL resolution failed: {error.detail}") from error
 
 
 def main(argv: list[str] | None = None) -> int:

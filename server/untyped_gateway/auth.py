@@ -170,7 +170,7 @@ class TokenVerifier:
         self._discovered_at = now
         return validated
 
-    def _resolve_jwks_url(self) -> str:
+    def resolve_jwks_url(self) -> str:
         try:
             if self.settings.oidc_issuer:
                 validate_auth_url(self.settings.oidc_issuer, field_name="OIDC_ISSUER")
@@ -185,7 +185,7 @@ class TokenVerifier:
         return self._discover_jwks_url()
 
     def _client(self) -> PyJWKClient:
-        url = self._resolve_jwks_url()
+        url = self.resolve_jwks_url()
         if self._jwks_client is None or self._last_jwks_url != url:
             self._jwks_client = PyJWKClient(
                 url,
