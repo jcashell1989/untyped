@@ -1259,7 +1259,8 @@ fn send_daemon_command_at(path: &Path, cmd: &str) -> Result<String, String> {
         .take(MAX_DAEMON_REPLY_BYTES)
         .read_to_string(&mut reply)
         .map_err(|err| format!("failed reading daemon reply: {err}"))?;
-    let trimmed = reply.trim_end_matches(['\r', '\n']);
+    // Remove only the LF written by writeln!; all earlier bytes belong to the reply.
+    let trimmed = reply.strip_suffix('\n').unwrap_or(&reply);
     if let Some(err_msg) = trimmed.strip_prefix("ERR ") {
         Err(err_msg.to_string())
     } else {
@@ -2502,6 +2503,7 @@ mod tests {
         let server = thread::spawn(move || {
             for reply in [
                 "OK First paragraph.\n\nSecond paragraph.\nThird line",
+                "OK café\r\n\r\n2. finish\n\n",
                 "ERR line one error\nline two detail",
             ] {
                 let (mut stream, _) = listener.accept().expect("accept");
@@ -2514,6 +2516,9 @@ mod tests {
 
         let ok = send_daemon_command_at(&sock, "stop").expect("multiline ok");
         assert_eq!(ok, "First paragraph.\n\nSecond paragraph.\nThird line");
+
+        let toggled = send_daemon_command_at(&sock, "toggle").expect("multiline toggle");
+        assert_eq!(toggled, "café\r\n\r\n2. finish\n\n");
 
         let err = send_daemon_command_at(&sock, "stop").expect_err("multiline err");
         assert_eq!(err, "line one error\nline two detail");
