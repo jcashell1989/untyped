@@ -1,8 +1,6 @@
 when:
   - event: ["pull_request"]
     branch: ["main"]
-  - event: ["push"]
-    branch: ["*"]
 
 engine: "nixery"
 
@@ -14,17 +12,15 @@ dependencies:
     - rustc
     - gcc
     - cacert
-    - bash
-    - coreutils
-    - gnugrep
 
 steps:
   - name: Test gateway and prosody helpers
     command: |
       cd server
+      export LD_LIBRARY_PATH="$(dirname "$(gcc -print-file-name=libstdc++.so.6)")"
       uv run --no-project --with-requirements requirements.txt --with pytest --with numpy python -m pytest -q tests
 
   - name: Test client
     command: |
       cd client
-      cargo test --locked
+      cargo test --locked -- --test-threads=1
