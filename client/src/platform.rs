@@ -612,6 +612,8 @@ fn pick_wayland_mime_type(types_output: &str) -> Option<String> {
         return None;
     }
     for preferred in [
+        "x-special/gnome-copied-files",
+        "text/uri-list",
         "image/png",
         "image/jpeg",
         "image/webp",
@@ -2575,6 +2577,14 @@ mod tests {
 
     #[test]
     fn picks_wayland_mime_type_preserving_non_text_clipboards() {
+        assert_eq!(
+            pick_wayland_mime_type("text/plain\ntext/uri-list\nx-special/gnome-copied-files\n"),
+            Some("x-special/gnome-copied-files".to_string())
+        );
+        assert_eq!(
+            pick_wayland_mime_type("text/plain;charset=utf-8\ntext/uri-list\n"),
+            Some("text/uri-list".to_string())
+        );
         assert_eq!(
             pick_wayland_mime_type("TARGETS\nimage/png\ntext/plain\n"),
             Some("image/png".to_string())
