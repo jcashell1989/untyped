@@ -171,3 +171,12 @@ def test_prosody_sidecar_http_enforces_upload_and_text_bounds() -> None:
             data={"text": "x" * 100},
         )
         assert big_text.status_code == 413
+
+
+@pytest.mark.parametrize("word", ["i", "like", "being", "its", "into", "about", "up", "out"])
+def test_function_words_match_feature_and_stress_threshold(word: str) -> None:
+    from prosody_sidecar.features import FUNCTION_WORDS
+
+    assert word in FUNCTION_WORDS
+    assert not is_word_stressed(word.upper() + ",", 0.80, 0.72, 0.88)
+    assert is_word_stressed(word, 0.88, 0.72, 0.88)

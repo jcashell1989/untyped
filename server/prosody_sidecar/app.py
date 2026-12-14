@@ -12,7 +12,7 @@ import numpy as np
 from fastapi import FastAPI, HTTPException, Request
 from starlette.datastructures import UploadFile
 
-from .features import ProsodyFeatureExtractor, decode_audio_bytes
+from .features import FUNCTION_WORDS, ProsodyFeatureExtractor, decode_audio_bytes
 from .model import (
     ProsodyAnalysis,
     WordStressScore,
@@ -80,42 +80,6 @@ def _load_checkpoint_safe(torch_mod: Any, checkpoint_path: Path) -> dict[str, An
         raise TypeError(f"Expected dict checkpoint in {checkpoint_path}")
     return checkpoint
 
-# Common unstressed function/filler words require a higher confidence bar to avoid
-# false emphasis from natural conversational pitch movement.
-_FUNCTION_WORDS = frozenset(
-    {
-        "a",
-        "an",
-        "and",
-        "are",
-        "as",
-        "at",
-        "be",
-        "been",
-        "but",
-        "by",
-        "for",
-        "from",
-        "i",
-        "if",
-        "in",
-        "is",
-        "it",
-        "like",
-        "of",
-        "on",
-        "or",
-        "so",
-        "than",
-        "that",
-        "the",
-        "to",
-        "was",
-        "were",
-        "with",
-    }
-)
-
 
 def is_word_stressed(
     word: str,
@@ -124,7 +88,7 @@ def is_word_stressed(
     function_word_threshold: float,
 ) -> bool:
     normalized = word.strip().strip("*`.,!?;:\"'").lower()
-    cutoff = function_word_threshold if normalized in _FUNCTION_WORDS else threshold
+    cutoff = function_word_threshold if normalized in FUNCTION_WORDS else threshold
     return bool(prob >= cutoff)
 
 

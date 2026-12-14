@@ -1,0 +1,30 @@
+when:
+  - event: ["pull_request"]
+    branch: ["main"]
+  - event: ["push"]
+    branch: ["*"]
+
+engine: "nixery"
+
+dependencies:
+  nixpkgs:
+    - python3
+    - uv
+    - cargo
+    - rustc
+    - gcc
+    - cacert
+    - bash
+    - coreutils
+    - gnugrep
+
+steps:
+  - name: Test gateway and prosody helpers
+    command: |
+      cd server
+      uv run --no-project --with-requirements requirements.txt --with pytest --with numpy python -m pytest -q tests
+
+  - name: Test client
+    command: |
+      cd client
+      cargo test --locked
