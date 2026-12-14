@@ -32,6 +32,8 @@ FUNCTION_WORDS = frozenset(
         "be",
         "been",
         "being",
+        "i",
+        "like",
         "it",
         "its",
         "and",
