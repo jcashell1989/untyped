@@ -445,6 +445,21 @@ mod tests {
     }
 
     #[test]
+    fn dictate_post_obeys_remaining_budget_when_gateway_stalls() {
+        // The TCP handshake completes but the gateway never returns headers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let result = post_dictate(
+            &url,
+            "test",
+            "audio/wav",
+            b"audio",
+            Duration::from_millis(100),
+        );
+        assert!(matches!(result, Err(ureq::Error::Timeout(_))), "{result:?}");
+    }
+
+    #[test]
     fn dictate_http_timeout_covers_gateway_pipeline_window() {
         // Gateway allows 90s whisper + 15s cleanup + 5s prosody = 110s.
         assert!(DICTATE_HTTP_TIMEOUT >= Duration::from_secs(115));
