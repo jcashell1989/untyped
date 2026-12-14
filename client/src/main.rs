@@ -338,6 +338,17 @@ mod tests {
         fs::write(&text, b"not an audio recording").expect("write text");
         assert!(read_validated_wav_file(&text).is_err());
 
+        let large = dir.join("oversized.wav");
+        let file = fs::File::create(&large).unwrap();
+        file.set_len(wav::MAX_AUDIO_UPLOAD_BYTES as u64 + 1)
+            .unwrap();
+        assert!(read_validated_wav_file(&large)
+            .unwrap_err()
+            .contains("too large"));
+        assert!(read_validated_wav_file(&dir)
+            .unwrap_err()
+            .contains("not a regular file"));
+
         let valid = dir.join("valid.wav");
         let wav_bytes =
             wav::encode_pcm16_samples_as_wav(&[0, 120, -90, 40], wav::TARGET_SAMPLE_RATE);
