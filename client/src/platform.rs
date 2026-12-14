@@ -1,6 +1,6 @@
 use std::fs::{self, DirBuilder, OpenOptions, Permissions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -212,13 +212,20 @@ fn bind_private_socket(path: &Path) -> Result<(UnixListener, DaemonLock), String
     ensure_private_socket_dir(parent)?;
     let lock = acquire_daemon_lock(parent)?;
 
-    if fs::symlink_metadata(path).is_ok() {
-        // Guard upgrades where an older pre-lock daemon is still actively listening on the socket.
-        if UnixStream::connect(path).is_ok() {
-            return Err(format!(
-                "another untyped daemon is already listening on {} (legacy daemon without lock file); stop it before starting a new daemon",
-                path.display()
-            ));
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if !meta.file_type().is_socket() {
+            return Err(format!("refusing to replace non-socket {}", path.display()));
+        }
+        // A legacy daemon may still own the socket without holding the lock.
+        match UnixStream::connect(path) {
+            Ok(_) => {
+                return Err(format!(
+                    "another untyped daemon is already listening on {}",
+                    path.display()
+                ))
+            }
+            Err(err) if err.kind() == ErrorKind::ConnectionRefused => {}
+            Err(err) => return Err(format!("cannot check socket {}: {err}", path.display())),
         }
         fs::remove_file(path)
             .map_err(|err| format!("failed removing stale socket {}: {err}", path.display()))?;
@@ -2445,6 +2452,26 @@ mod tests {
         drop(listener);
         drop(lock);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_preserves_legacy_listener_and_unrelated_files() {
+        let dir = PathBuf::from(format!("/tmp/untyped-legacy-{}", std::process::id()));
+        ensure_private_socket_dir(&dir).unwrap();
+        let sock = dir.join("untyped.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let inode = fs::metadata(&sock).unwrap().ino();
+        assert!(bind_private_socket(&sock)
+            .unwrap_err()
+            .contains("listening"));
+        assert_eq!(fs::metadata(&sock).unwrap().ino(), inode);
+        drop(listener);
+        fs::remove_file(&sock).unwrap();
+
+        fs::write(&sock, b"keep").unwrap();
+        assert!(bind_private_socket(&sock).is_err());
+        assert_eq!(fs::read(&sock).unwrap(), b"keep");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
