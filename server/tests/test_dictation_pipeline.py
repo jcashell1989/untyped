@@ -1006,3 +1006,14 @@ def test_apply_emphasis_handles_contractions_and_reordered_clauses() -> None:
         )
         == "check check check check the logs *now* check check check check the metrics later."
     )
+
+
+@pytest.mark.parametrize(("occurrence", "expected"), [(0, "Deploy on Thursday."), (1, "*Deploy* on Thursday.")])
+def test_cleanup_maps_occurrences_without_per_word_scores(occurrence: int, expected: str) -> None:
+    # Older sidecars can report occurrences without a complete word score list.
+    assert apply_emphasis(
+        "Deploy on Thursday.",
+        ("deploy",),
+        (("deploy", occurrence),),
+        raw_text="deploy Wednesday no wait deploy on Thursday",
+    ) == expected
